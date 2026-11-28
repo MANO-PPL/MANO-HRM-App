@@ -12,10 +12,12 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter_application/shared/widgets/glass_container.dart';
 import 'package:flutter_application/shared/widgets/glass_date_picker.dart';
 import 'package:flutter_application/shared/services/auth_service.dart';
+import 'package:flutter_application/shared/services/context_service.dart';
 import 'package:flutter_application/shared/services/network_monitor.dart';
 import 'package:flutter_application/shared/services/local_notification_service.dart';
 import 'package:flutter_application/features/attendance/core/attendance_record.dart';
 import 'package:flutter_application/features/attendance/core/attendance_service.dart';
+import 'package:flutter_application/features/geo_fencing/core/location_service.dart';
 import 'package:flutter_application/features/attendance/widgets/late_arrival_dialog_mobile.dart';
 import 'package:flutter_application/features/attendance/widgets/correction_request_dialog_mobile.dart';
 import 'package:flutter_application/features/attendance/core/correction_request.dart'; // Added
@@ -30,7 +32,8 @@ class MarkAttendanceMobile extends StatefulWidget {
   State<MarkAttendanceMobile> createState() => _MarkAttendanceMobileState();
 }
 
-class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with WidgetsBindingObserver {
+class _MarkAttendanceMobileState extends State<MarkAttendanceMobile>
+    with WidgetsBindingObserver {
   late AttendanceService _attendanceService;
   final ImagePicker _picker = ImagePicker();
   DateTime _selectedDate = DateTime.now();
@@ -54,16 +57,53 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
     final auth = Provider.of<AuthService>(context, listen: false);
     _attendanceService = AttendanceService(auth.dio);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      final attProvider = Provider.of<AttendanceProvider>(context, listen: false);
+      final attProvider = Provider.of<AttendanceProvider>(
+        context,
+        listen: false,
+      );
       attProvider.fetchRecords(_selectedDate, forceRefresh: true);
       final today = DateTime.now();
-      if (DateFormat('yyyy-MM-dd').format(_selectedDate) != DateFormat('yyyy-MM-dd').format(today)) {
-        attProvider.fetchRecords(today, forceRefresh: true, silentRefresh: true);
+      if (DateFormat('yyyy-MM-dd').format(_selectedDate) !=
+          DateFormat('yyyy-MM-dd').format(today)) {
+        attProvider.fetchRecords(
+          today,
+          forceRefresh: true,
+          silentRefresh: true,
+        );
       }
       attProvider.fetchShiftPolicy();
+      try {
+        context.read<ContextService?>()?.ensureSyncedBeforeAttendance().then((
+          _,
+        ) {
+          if (mounted) attProvider.fetchShiftPolicy();
+        });
+      } catch (_) {}
       _prewarmLocation();
       _startLocationListening();
     });
+  }
+
+  String? _evaluateClientGeofence(
+    ContextService? cs,
+    double lat,
+    double lng,
+    double? accuracy,
+  ) {
+    if (cs == null || cs.assignedLocations.isEmpty) return null;
+    final acc = accuracy ?? 25.0;
+    for (final loc in cs.assignedLocations) {
+      final res = LocationService.evaluateGeofence(
+        userLat: lat,
+        userLng: lng,
+        accuracy: acc,
+        targetLat: loc.latitude,
+        targetLng: loc.longitude,
+        radiusMeters: loc.radiusMeters.toDouble(),
+      );
+      if (res.isInside) return 'inside';
+    }
+    return 'outside';
   }
 
   @override
@@ -77,9 +117,13 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       final now = DateTime.now();
-      if (_lastResumeFetchTime == null || now.difference(_lastResumeFetchTime!) > const Duration(seconds: 15)) {
+      if (_lastResumeFetchTime == null ||
+          now.difference(_lastResumeFetchTime!) > const Duration(seconds: 15)) {
         _lastResumeFetchTime = now;
         _fetchRecords(silent: true, force: true);
+        try {
+          context.read<ContextService?>()?.ensureSyncedBeforeAttendance();
+        } catch (_) {}
       }
     }
   }
@@ -87,17 +131,22 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
   void _startLocationListening() async {
     try {
       final permission = await Geolocator.checkPermission();
-      if (permission == LocationPermission.always || permission == LocationPermission.whileInUse) {
-        _positionStreamSub = Geolocator.getPositionStream(
-          locationSettings: const LocationSettings(
-            accuracy: LocationAccuracy.high,
-            distanceFilter: 10,
-          ),
-        ).listen((position) {
-          _realtimePosition = position;
-        }, onError: (e) {
-          debugPrint("Error in position stream: $e");
-        });
+      if (permission == LocationPermission.always ||
+          permission == LocationPermission.whileInUse) {
+        _positionStreamSub =
+            Geolocator.getPositionStream(
+              locationSettings: const LocationSettings(
+                accuracy: LocationAccuracy.high,
+                distanceFilter: 10,
+              ),
+            ).listen(
+              (position) {
+                _realtimePosition = position;
+              },
+              onError: (e) {
+                debugPrint("Error in position stream: $e");
+              },
+            );
       }
     } catch (e) {
       debugPrint("Failed to start location listening: $e");
@@ -107,8 +156,12 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
   void _prewarmLocation() async {
     try {
       final permission = await Geolocator.checkPermission();
-      if (permission == LocationPermission.always || permission == LocationPermission.whileInUse) {
-        Geolocator.getLastKnownPosition().then((_) => null, onError: (_) => null);
+      if (permission == LocationPermission.always ||
+          permission == LocationPermission.whileInUse) {
+        Geolocator.getLastKnownPosition().then(
+          (_) => null,
+          onError: (_) => null,
+        );
         Geolocator.getCurrentPosition(
           locationSettings: const LocationSettings(
             accuracy: LocationAccuracy.high,
@@ -123,16 +176,27 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
 
   Future<void> _fetchRecords({bool silent = false, bool force = false}) async {
     final attProvider = Provider.of<AttendanceProvider>(context, listen: false);
-    await attProvider.fetchRecords(_selectedDate, forceRefresh: force, silentRefresh: silent);
+    await attProvider.fetchRecords(
+      _selectedDate,
+      forceRefresh: force,
+      silentRefresh: silent,
+    );
     final today = DateTime.now();
-    if (DateFormat('yyyy-MM-dd').format(_selectedDate) != DateFormat('yyyy-MM-dd').format(today)) {
-      await attProvider.fetchRecords(today, forceRefresh: force, silentRefresh: true);
+    if (DateFormat('yyyy-MM-dd').format(_selectedDate) !=
+        DateFormat('yyyy-MM-dd').format(today)) {
+      await attProvider.fetchRecords(
+        today,
+        forceRefresh: force,
+        silentRefresh: true,
+      );
     }
   }
 
   Future<Position?> _getCurrentLocation() async {
     void logLocationStage(String stage, Stopwatch stopwatch) {
-      debugPrint('Attendance location flow (mobile): $stage took ${stopwatch.elapsedMilliseconds} ms');
+      debugPrint(
+        'Attendance location flow (mobile): $stage took ${stopwatch.elapsedMilliseconds} ms',
+      );
     }
 
     final serviceCheckStopwatch = Stopwatch()..start();
@@ -158,12 +222,15 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
       permission = await Geolocator.requestPermission();
       if (permission == LocationPermission.denied) {
         if (mounted) {
-          context.showToast("Location permission is required to mark attendance.", isWarning: true);
+          context.showToast(
+            "Location permission is required to mark attendance.",
+            isWarning: true,
+          );
         }
         return null;
       }
     }
-    
+
     if (permission == LocationPermission.deniedForever) {
       if (mounted) {
         context.showToast(
@@ -182,7 +249,9 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
     if (_realtimePosition != null) {
       final age = DateTime.now().difference(_realtimePosition!.timestamp);
       if (age.inSeconds < 15 && _realtimePosition!.accuracy <= 100) {
-        debugPrint("Using fresh stream position: age=${age.inSeconds}s, accuracy=${_realtimePosition!.accuracy}m");
+        debugPrint(
+          "Using fresh stream position: age=${age.inSeconds}s, accuracy=${_realtimePosition!.accuracy}m",
+        );
         return _realtimePosition;
       }
     }
@@ -193,7 +262,9 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
       if (lastKnown != null) {
         final age = DateTime.now().difference(lastKnown.timestamp);
         if (age.inSeconds < 45 && lastKnown.accuracy <= 100) {
-          debugPrint("Using fresh last known position: age=${age.inSeconds}s, accuracy=${lastKnown.accuracy}m");
+          debugPrint(
+            "Using fresh last known position: age=${age.inSeconds}s, accuracy=${lastKnown.accuracy}m",
+          );
           return lastKnown;
         }
       }
@@ -210,7 +281,9 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
         ),
       );
     } catch (e) {
-      debugPrint("High accuracy location fetch failed/timed out. Trying any last known fallback...");
+      debugPrint(
+        "High accuracy location fetch failed/timed out. Trying any last known fallback...",
+      );
       try {
         final lastKnown = await Geolocator.getLastKnownPosition();
         if (lastKnown != null) return lastKnown;
@@ -241,14 +314,20 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
 
     if (!_isViewingToday) {
       if (mounted) {
-        context.showToast("Attendance punches are only allowed for today's date.", isWarning: true);
+        context.showToast(
+          "Attendance punches are only allowed for today's date.",
+          isWarning: true,
+        );
       }
       return;
     }
 
     if (!NetworkMonitor().isOnline) {
       if (mounted) {
-        context.showToast("No internet connection. Offline check-in/out is disabled.", isError: true);
+        context.showToast(
+          "No internet connection. Offline check-in/out is disabled.",
+          isError: true,
+        );
       }
       return;
     }
@@ -267,12 +346,15 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
     final Future<Position?> locationFuture = _getCurrentLocation();
 
     try {
-      var provider = context.read<AttendanceProvider>();
+      ContextService? contextService;
+      try {
+        contextService = context.read<ContextService?>();
+      } catch (_) {}
+      final provider = context.read<AttendanceProvider>();
+      // Best-effort fail-open context pre-sync before inspecting client UI rules
+      await contextService?.ensureSyncedBeforeAttendance();
+      await provider.fetchShiftPolicy();
       var shiftPolicy = provider.shiftPolicy;
-      if (shiftPolicy == null) {
-        await provider.fetchShiftPolicy();
-        shiftPolicy = provider.shiftPolicy;
-      }
 
       final bool isAssigned = shiftPolicy != null && shiftPolicy.isAssigned;
       final bool isSelfieRequired = isAssigned
@@ -297,7 +379,9 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                 'Camera permission is required for ${isTimeIn ? "Time In" : "Time Out"}.',
                 isError: true,
                 actionLabel: status.isPermanentlyDenied ? "SETTINGS" : null,
-                onActionPressed: status.isPermanentlyDenied ? () async => await openAppSettings() : null,
+                onActionPressed: status.isPermanentlyDenied
+                    ? () async => await openAppSettings()
+                    : null,
               );
             }
             return;
@@ -308,14 +392,16 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
         final cameraCaptureStopwatch = Stopwatch()..start();
         try {
           photo = await _picker.pickImage(
-            source: ImageSource.camera, 
+            source: ImageSource.camera,
             preferredCameraDevice: CameraDevice.front,
             maxWidth: 1024,
             maxHeight: 1024,
             imageQuality: 70,
           );
         } catch (e) {
-          debugPrint('ImagePicker front camera failed: $e, retrying standard camera...');
+          debugPrint(
+            'ImagePicker front camera failed: $e, retrying standard camera...',
+          );
           try {
             photo = await _picker.pickImage(
               source: ImageSource.camera,
@@ -328,7 +414,7 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
           }
         }
         logStage('camera capture', cameraCaptureStopwatch);
-        
+
         if (photo == null) {
           setState(() {
             _isProcessing = false;
@@ -336,7 +422,10 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
             _isTimeOutProcessing = false;
           });
           if (mounted) {
-            context.showToast('Attendance cancelled: Selfie not captured.', isWarning: true);
+            context.showToast(
+              'Attendance cancelled: Selfie not captured.',
+              isWarning: true,
+            );
           }
           return;
         }
@@ -361,6 +450,15 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
       final punchTimestamp = DateTime.now().toIso8601String();
 
       Future<void> performApiCall(String? lateReason) async {
+        final clientGeo = _evaluateClientGeofence(
+          contextService,
+          position.latitude,
+          position.longitude,
+          position.accuracy,
+        );
+        final ctxVer = contextService != null && contextService.userVersion > 0
+            ? contextService.userVersion
+            : null;
         if (isTimeIn) {
           await _attendanceService.timeIn(
             latitude: position.latitude,
@@ -369,6 +467,8 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
             imageFile: photo != null ? File(photo.path) : null,
             lateReason: lateReason,
             timestamp: punchTimestamp,
+            clientGeofenceResult: clientGeo,
+            contextUserVersion: ctxVer,
           );
         } else {
           await _attendanceService.timeOut(
@@ -377,6 +477,8 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
             accuracy: position.accuracy,
             imageFile: photo != null ? File(photo.path) : null,
             timestamp: punchTimestamp,
+            clientGeofenceResult: clientGeo,
+            contextUserVersion: ctxVer,
           );
         }
       }
@@ -388,29 +490,37 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
       try {
         final apiStopwatch = Stopwatch()..start();
         await performApiCall(null);
-        logStage(isTimeIn ? 'Time In API call' : 'Time Out API call', apiStopwatch);
+        logStage(
+          isTimeIn ? 'Time In API call' : 'Time Out API call',
+          apiStopwatch,
+        );
         success = true;
       } catch (e) {
         final msg = e.toString().toLowerCase();
-        if (isTimeIn && (
-            msg.contains("reason") || 
-            msg.contains("late") || 
-            msg.contains("remark") || 
-            msg.contains("lateness")
-        )) {
-           caughtReasonError = msg;
-        } else if (isTimeIn && (
-            msg.contains("already") || 
-            msg.contains("timed in") || 
-            msg.contains("clocked in") || 
-            msg.contains("time in") ||
-            msg.contains("time out first")
-        )) {
+        if (isTimeIn &&
+            (msg.contains("reason") ||
+                msg.contains("late") ||
+                msg.contains("remark") ||
+                msg.contains("lateness"))) {
+          caughtReasonError = msg;
+        } else if (isTimeIn &&
+            (msg.contains("already") ||
+                msg.contains("timed in") ||
+                msg.contains("clocked in") ||
+                msg.contains("time in") ||
+                msg.contains("time out first"))) {
           if (!mounted) return;
           // Self-healing: Backend confirms user already timed in today!
-          final attProvider = Provider.of<AttendanceProvider>(context, listen: false);
+          final attProvider = Provider.of<AttendanceProvider>(
+            context,
+            listen: false,
+          );
           attProvider.invalidateCache(DateTime.now());
-          await attProvider.fetchRecords(DateTime.now(), forceRefresh: true, silentRefresh: false);
+          await attProvider.fetchRecords(
+            DateTime.now(),
+            forceRefresh: true,
+            silentRefresh: false,
+          );
           if (mounted) {
             setState(() {
               _selectedDate = DateTime.now();
@@ -424,18 +534,24 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
             );
           }
           return;
-        } else if (!isTimeIn && (
-            msg.contains("already") || 
-            msg.contains("timed out") || 
-            msg.contains("clocked out") || 
-            msg.contains("no active") ||
-            msg.contains("not timed in")
-        )) {
+        } else if (!isTimeIn &&
+            (msg.contains("already") ||
+                msg.contains("timed out") ||
+                msg.contains("clocked out") ||
+                msg.contains("no active") ||
+                msg.contains("not timed in"))) {
           if (!mounted) return;
           // Self-healing: Backend confirms no active session or already clocked out
-          final attProvider = Provider.of<AttendanceProvider>(context, listen: false);
+          final attProvider = Provider.of<AttendanceProvider>(
+            context,
+            listen: false,
+          );
           attProvider.invalidateCache(DateTime.now());
-          await attProvider.fetchRecords(DateTime.now(), forceRefresh: true, silentRefresh: false);
+          await attProvider.fetchRecords(
+            DateTime.now(),
+            forceRefresh: true,
+            silentRefresh: false,
+          );
           if (mounted) {
             setState(() {
               _selectedDate = DateTime.now();
@@ -450,29 +566,35 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
           }
           return;
         } else {
-           if (mounted) {
-             final lateReasonStopwatch = Stopwatch()..start();
-             context.showExceptionToast(
-               e,
-               fallback: isTimeIn
-                   ? 'Failed to clock in. Please try again.'
-                   : 'Failed to clock out. Please try again.',
-             );
-             logStage('error handling before fallback toast', lateReasonStopwatch);
-           }
-           final isBg = WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed;
-           if (isBg) {
-             LocalNotificationService.showNotification(
-               title: isTimeIn ? 'Clock In Failed' : 'Clock Out Failed',
-               body: 'Failed to complete: ${e.toString().replaceAll("Exception: ", "")}',
-             );
-           }
-           setState(() {
-             _isProcessing = false;
-             _isTimeInProcessing = false;
-             _isTimeOutProcessing = false;
-           });
-           return;
+          if (mounted) {
+            final lateReasonStopwatch = Stopwatch()..start();
+            context.showExceptionToast(
+              e,
+              fallback: isTimeIn
+                  ? 'Failed to clock in. Please try again.'
+                  : 'Failed to clock out. Please try again.',
+            );
+            logStage(
+              'error handling before fallback toast',
+              lateReasonStopwatch,
+            );
+          }
+          final isBg =
+              WidgetsBinding.instance.lifecycleState !=
+              AppLifecycleState.resumed;
+          if (isBg) {
+            LocalNotificationService.showNotification(
+              title: isTimeIn ? 'Clock In Failed' : 'Clock Out Failed',
+              body:
+                  'Failed to complete: ${e.toString().replaceAll("Exception: ", "")}',
+            );
+          }
+          setState(() {
+            _isProcessing = false;
+            _isTimeInProcessing = false;
+            _isTimeOutProcessing = false;
+          });
+          return;
         }
       }
 
@@ -491,11 +613,13 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
       if (caughtReasonError != null) {
         if (!mounted) return;
 
-        final isBg = WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed;
+        final isBg =
+            WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed;
         if (isBg) {
           LocalNotificationService.showNotification(
             title: 'Late Arrival Reason Required',
-            body: 'Please open the app to submit your late arrival reason and complete Clock In.',
+            body:
+                'Please open the app to submit your late arrival reason and complete Clock In.',
           );
           setState(() {
             _isProcessing = false;
@@ -504,7 +628,7 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
         }
 
         final reason = await LateArrivalDialogMobile.show(context);
-        
+
         if (reason == null || reason.isEmpty) {
           setState(() {
             _isProcessing = false;
@@ -520,12 +644,17 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
           final retryApiStopwatch = Stopwatch()..start();
           await performApiCall(reason);
           logStage('Time In API retry with late reason', retryApiStopwatch);
-          
+
           if (mounted) {
-             context.showToast("Late arrival reason submitted successfully.", isSuccess: true);
-             await _showSuccessDialog(isTimeIn);
+            context.showToast(
+              "Late arrival reason submitted successfully.",
+              isSuccess: true,
+            );
+            await _showSuccessDialog(isTimeIn);
           }
-          final isBgNow = WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed;
+          final isBgNow =
+              WidgetsBinding.instance.lifecycleState !=
+              AppLifecycleState.resumed;
           if (isBgNow) {
             LocalNotificationService.showNotification(
               title: 'Clock In Successful',
@@ -534,22 +663,30 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
           }
         } catch (e) {
           if (mounted) {
-            context.showExceptionToast(e, fallback: 'Failed to submit late arrival reason.');
+            context.showExceptionToast(
+              e,
+              fallback: 'Failed to submit late arrival reason.',
+            );
           }
-          final isBgNow = WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed;
+          final isBgNow =
+              WidgetsBinding.instance.lifecycleState !=
+              AppLifecycleState.resumed;
           if (isBgNow) {
             LocalNotificationService.showNotification(
               title: 'Clock In Failed',
-              body: 'Failed to submit late arrival reason: ${e.toString().replaceAll("Exception: ", "")}',
+              body:
+                  'Failed to submit late arrival reason: ${e.toString().replaceAll("Exception: ", "")}',
             );
           }
         }
       }
-
     } catch (e) {
-       if (mounted) {
-         context.showExceptionToast(e, fallback: 'Camera or location error. Please try again.');
-       }
+      if (mounted) {
+        context.showExceptionToast(
+          e,
+          fallback: 'Camera or location error. Please try again.',
+        );
+      }
     } finally {
       if (mounted) {
         setState(() {
@@ -571,14 +708,19 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
         isSuccess: true,
       );
     }
-    
+
     if (mounted) {
       // 1. Await today's record loading silently so existing cards do not flicker
-      await Provider.of<AttendanceProvider>(context, listen: false)
-          .fetchRecords(DateTime.now(), forceRefresh: true, silentRefresh: true);
+      await Provider.of<AttendanceProvider>(
+        context,
+        listen: false,
+      ).fetchRecords(DateTime.now(), forceRefresh: true, silentRefresh: true);
       // 2. Start background sync for geocoding and image loading
       if (mounted) {
-        Provider.of<AttendanceProvider>(context, listen: false).startRealtimeSync(DateTime.now());
+        Provider.of<AttendanceProvider>(
+          context,
+          listen: false,
+        ).startRealtimeSync(DateTime.now());
       }
     }
   }
@@ -617,7 +759,9 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
   ) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final timeInStr = activeRecord?.timeIn;
-    final formattedTime = timeInStr != null ? _formatTime(timeInStr) : 'Recorded';
+    final formattedTime = timeInStr != null
+        ? _formatTime(timeInStr)
+        : 'Recorded';
     final elapsed = _getElapsedTime(timeInStr);
 
     return Container(
@@ -664,7 +808,10 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
               const Spacer(),
               if (elapsed.isNotEmpty)
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
                   decoration: BoxDecoration(
                     color: const Color(0xFF10B981).withValues(alpha: 0.15),
                     borderRadius: BorderRadius.circular(20),
@@ -672,7 +819,11 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      const Icon(Icons.timer_outlined, size: 12, color: Color(0xFF059669)),
+                      const Icon(
+                        Icons.timer_outlined,
+                        size: 12,
+                        color: Color(0xFF059669),
+                      ),
                       const SizedBox(width: 4),
                       Text(
                         elapsed,
@@ -724,7 +875,10 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                 _fetchRecords(force: true);
               },
               child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
                 decoration: BoxDecoration(
                   color: const Color(0xFF10B981).withValues(alpha: 0.2),
                   borderRadius: BorderRadius.circular(8),
@@ -732,7 +886,11 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Icon(Icons.today_rounded, size: 14, color: Color(0xFF059669)),
+                    const Icon(
+                      Icons.today_rounded,
+                      size: 14,
+                      color: Color(0xFF059669),
+                    ),
                     const SizedBox(width: 6),
                     Text(
                       'Viewing past date. Tap to view Today\'s active shift',
@@ -757,24 +915,40 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
     return Consumer<AttendanceProvider>(
       builder: (context, provider, child) {
         final todayStr = DateFormat('yyyy-MM-dd').format(DateTime.now());
-        final isViewingToday = DateFormat('yyyy-MM-dd').format(_selectedDate) == todayStr;
+        final isViewingToday =
+            DateFormat('yyyy-MM-dd').format(_selectedDate) == todayStr;
 
         final dateRecords = provider.getRecordsForDate(_selectedDate);
         final records = isViewingToday
             ? (provider.todayRecords.isNotEmpty
-                ? provider.todayRecords.where((r) => provider.isRecordToday(r)).toList()
-                : dateRecords)
+                  ? provider.todayRecords
+                        .where((r) => provider.isRecordToday(r))
+                        .toList()
+                  : dateRecords)
             : dateRecords;
         final isLoading = provider.isLoading;
 
-        final bool hasActiveInSelectedDate = isViewingToday &&
-            records.any((r) => r.timeIn != null && r.timeOut == null && provider.isRecordToday(r));
-        final bool isCheckedIn = isViewingToday && (hasActiveInSelectedDate || provider.isCheckedInToday);
+        final bool hasActiveInSelectedDate =
+            isViewingToday &&
+            records.any(
+              (r) =>
+                  r.timeIn != null &&
+                  r.timeOut == null &&
+                  provider.isRecordToday(r),
+            );
+        final bool isCheckedIn =
+            isViewingToday &&
+            (hasActiveInSelectedDate || provider.isCheckedInToday);
 
         AttendanceRecord? activeRecord;
         if (isCheckedIn) {
           try {
-            activeRecord = records.firstWhere((r) => r.timeIn != null && r.timeOut == null && provider.isRecordToday(r));
+            activeRecord = records.firstWhere(
+              (r) =>
+                  r.timeIn != null &&
+                  r.timeOut == null &&
+                  provider.isRecordToday(r),
+            );
           } catch (_) {
             activeRecord = provider.activeSessionRecord;
           }
@@ -797,54 +971,74 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
 
             // Active Shift Status & Next Steps Card
             if (isCheckedIn && isViewingToday) ...[
-              _buildActiveShiftGuidanceCard(context, activeRecord, isViewingToday, provider),
+              _buildActiveShiftGuidanceCard(
+                context,
+                activeRecord,
+                isViewingToday,
+                provider,
+              ),
               const SizedBox(height: 4),
             ],
 
             // 1. Action Buttons
             _buildActionButtons(context, isCheckedIn, isViewingToday),
             const SizedBox(height: 10),
-            
+
             // 2. Select Date Header
             _buildSelectDateHeader(context),
             const SizedBox(height: 6),
-            
+
             // 3. Horizontal Date Scroller
             _buildHorizontalDateScroller(context),
             const SizedBox(height: 10),
-            
+
             // 4. Logs Header (with + Correction)
             _buildLogsHeader(context, records),
             const SizedBox(height: 8),
-            
+
             // 5. Logs List or Empty State
             if (isLoading && records.isEmpty)
-               const Center(child: Padding(
-                 padding: EdgeInsets.symmetric(vertical: 40),
-                 child: CircularProgressIndicator(),
-               ))
+              const Center(
+                child: Padding(
+                  padding: EdgeInsets.symmetric(vertical: 40),
+                  child: CircularProgressIndicator(),
+                ),
+              )
             else if (records.isEmpty)
-               _buildEmptyState(context)
+              _buildEmptyState(context)
             else
-               ...records.map((record) => Padding(
-                 padding: const EdgeInsets.only(bottom: 8),
-                 child: _buildSessionCard(context, record),
-               )),
+              ...records.map(
+                (record) => Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: _buildSessionCard(context, record),
+                ),
+              ),
           ],
         );
       },
     );
   }
 
-  Widget _buildMissedPunchBanner(BuildContext context, DateTime missedDate, AttendanceProvider provider) {
+  Widget _buildMissedPunchBanner(
+    BuildContext context,
+    DateTime missedDate,
+    AttendanceProvider provider,
+  ) {
     final dateLabel = DateFormat('EEE, MMM d').format(missedDate);
     final deadlineDays = provider.correctionDeadlineDays;
     // Expiry = end-of-day on (missedDate + deadlineDays days)
-    final expiry = DateTime(missedDate.year, missedDate.month, missedDate.day)
-        .add(Duration(days: deadlineDays + 1)); // +1 so the full last day counts
+    final expiry = DateTime(
+      missedDate.year,
+      missedDate.month,
+      missedDate.day,
+    ).add(Duration(days: deadlineDays + 1)); // +1 so the full last day counts
     final hoursLeft = expiry.difference(DateTime.now()).inHours;
     final daysLeft = expiry.difference(DateTime.now()).inDays;
-    final daysLeftLabel = hoursLeft <= 0 ? 'Expired' : daysLeft == 0 ? 'Last chance today' : '$daysLeft day${daysLeft == 1 ? '' : 's'} left';
+    final daysLeftLabel = hoursLeft <= 0
+        ? 'Expired'
+        : daysLeft == 0
+        ? 'Last chance today'
+        : '$daysLeft day${daysLeft == 1 ? '' : 's'} left';
     final isExpired = hoursLeft <= 0;
 
     return InkWell(
@@ -872,7 +1066,9 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
           borderRadius: BorderRadius.circular(16),
           boxShadow: [
             BoxShadow(
-              color: (isExpired ? Colors.red : Colors.orange).withValues(alpha: 0.35),
+              color: (isExpired ? Colors.red : Colors.orange).withValues(
+                alpha: 0.35,
+              ),
               blurRadius: 12,
               offset: const Offset(0, 4),
             ),
@@ -898,7 +1094,9 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    isExpired ? 'Missed Punch - Deadline Passed' : 'Missed Time-Out Detected',
+                    isExpired
+                        ? 'Missed Punch - Deadline Passed'
+                        : 'Missed Time-Out Detected',
                     style: GoogleFonts.poppins(
                       fontSize: 13,
                       fontWeight: FontWeight.w600,
@@ -933,7 +1131,10 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                 style: ElevatedButton.styleFrom(
                   backgroundColor: Colors.white,
                   foregroundColor: const Color(0xFFEA580C),
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 8,
+                  ),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(12),
                   ),
@@ -957,14 +1158,20 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
   void _showCheckpointModal() async {
     if (!_isViewingToday) {
       if (mounted) {
-        context.showToast("Checkpoints can only be marked for today's date.", isWarning: true);
+        context.showToast(
+          "Checkpoints can only be marked for today's date.",
+          isWarning: true,
+        );
       }
       return;
     }
 
     if (!NetworkMonitor().isOnline) {
       if (mounted) {
-        context.showToast("No internet connection. Offline checkpoint is disabled.", isError: true);
+        context.showToast(
+          "No internet connection. Offline checkpoint is disabled.",
+          isError: true,
+        );
       }
       return;
     }
@@ -983,13 +1190,18 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
 
     if (shiftPolicy != null && !shiftPolicy.checkpointEnabled) {
       if (mounted) {
-        context.showToast('Checkpoints are disabled by your shift policy.', isWarning: true);
+        context.showToast(
+          'Checkpoints are disabled by your shift policy.',
+          isWarning: true,
+        );
       }
       return;
     }
 
     final bool isAssigned = shiftPolicy != null && shiftPolicy.isAssigned;
-    final bool isSelfieRequired = isAssigned ? shiftPolicy.checkpointSelfie : false;
+    final bool isSelfieRequired = isAssigned
+        ? shiftPolicy.checkpointSelfie
+        : false;
 
     // Immediately kick off parallel background GPS resolution
     final Future<Position?> locationFuture = _getCurrentLocation();
@@ -1028,7 +1240,10 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
       final photoFile = photo ?? capturedPhoto;
       if (isSelfieRequired && photoFile == null) {
         if (ctx.mounted) {
-          ctx.showToast('Selfie is required to mark checkpoint.', isWarning: true);
+          ctx.showToast(
+            'Selfie is required to mark checkpoint.',
+            isWarning: true,
+          );
         }
         return;
       }
@@ -1054,19 +1269,39 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
 
         if (pos == null) {
           if (ctx.mounted) {
-            ctx.showToast('Unable to acquire GPS location. Please check location settings.', isError: true);
+            ctx.showToast(
+              'Unable to acquire GPS location. Please check location settings.',
+              isError: true,
+            );
           }
           setModalState(() => isSubmitting = false);
           return;
         }
 
         final noteText = noteController.text.trim();
+        ContextService? cs;
+        if (mounted) {
+          try {
+            cs = context.read<ContextService?>();
+          } catch (_) {}
+        }
+        await cs?.ensureSyncedBeforeAttendance();
+        final clientGeo = _evaluateClientGeofence(
+          cs,
+          pos.latitude,
+          pos.longitude,
+          pos.accuracy,
+        );
         await provider.markCheckpoint(
           latitude: pos.latitude,
           longitude: pos.longitude,
           accuracy: pos.accuracy,
           note: noteText.isEmpty ? null : noteText,
           imageFile: photoFile != null ? File(photoFile.path) : null,
+          clientGeofenceResult: clientGeo,
+          contextUserVersion: (cs != null && cs.userVersion > 0)
+              ? cs.userVersion
+              : null,
         );
 
         HapticFeedback.heavyImpact();
@@ -1078,7 +1313,10 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
         }
       } catch (e) {
         if (ctx.mounted) {
-          ctx.showToast('Failed to mark checkpoint: ${e.toString().replaceAll("Exception: ", "")}', isError: true);
+          ctx.showToast(
+            'Failed to mark checkpoint: ${e.toString().replaceAll("Exception: ", "")}',
+            isError: true,
+          );
         }
       } finally {
         if (ctx.mounted) {
@@ -1101,7 +1339,9 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
             'Camera permission is required for checkpoint selfie.',
             isError: true,
             actionLabel: status.isPermanentlyDenied ? "SETTINGS" : null,
-            onActionPressed: status.isPermanentlyDenied ? () async => await openAppSettings() : null,
+            onActionPressed: status.isPermanentlyDenied
+                ? () async => await openAppSettings()
+                : null,
           );
         }
         return;
@@ -1117,7 +1357,9 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
           imageQuality: 70,
         );
       } catch (e) {
-        debugPrint('Checkpoint front camera failed: $e, retrying standard camera...');
+        debugPrint(
+          'Checkpoint front camera failed: $e, retrying standard camera...',
+        );
         try {
           photo = await _picker.pickImage(
             source: ImageSource.camera,
@@ -1155,7 +1397,9 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
             ),
             decoration: BoxDecoration(
               color: isDark ? const Color(0xFF161B22) : Colors.white,
-              borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+              borderRadius: const BorderRadius.vertical(
+                top: Radius.circular(24),
+              ),
               boxShadow: [
                 BoxShadow(
                   color: Colors.black.withValues(alpha: 0.2),
@@ -1189,10 +1433,16 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                         width: 40,
                         height: 40,
                         decoration: BoxDecoration(
-                          color: const Color(0xFF6366F1).withValues(alpha: 0.12),
+                          color: const Color(
+                            0xFF6366F1,
+                          ).withValues(alpha: 0.12),
                           borderRadius: BorderRadius.circular(12),
                         ),
-                        child: const Icon(Icons.my_location_rounded, color: Color(0xFF6366F1), size: 22),
+                        child: const Icon(
+                          Icons.my_location_rounded,
+                          color: Color(0xFF6366F1),
+                          size: 22,
+                        ),
                       ),
                       const SizedBox(width: 12),
                       Expanded(
@@ -1201,7 +1451,10 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                           children: [
                             Text(
                               'Quick Checkpoint',
-                              style: GoogleFonts.poppins(fontSize: 17, fontWeight: FontWeight.w600),
+                              style: GoogleFonts.poppins(
+                                fontSize: 17,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
                             Text(
                               'Time: ${DateFormat('hh:mm a').format(DateTime.now())}',
@@ -1216,12 +1469,19 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                       ),
                       // Live GPS Badge
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
                         decoration: BoxDecoration(
-                          color: isDark ? const Color(0x33232644) : const Color(0xFFF1F5F9),
+                          color: isDark
+                              ? const Color(0x33232644)
+                              : const Color(0xFFF1F5F9),
                           borderRadius: BorderRadius.circular(20),
                           border: Border.all(
-                            color: isDark ? Colors.white.withValues(alpha: 0.08) : Colors.black.withValues(alpha: 0.06),
+                            color: isDark
+                                ? Colors.white.withValues(alpha: 0.08)
+                                : Colors.black.withValues(alpha: 0.06),
                           ),
                         ),
                         child: Row(
@@ -1235,7 +1495,9 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                                 shape: BoxShape.circle,
                                 boxShadow: [
                                   BoxShadow(
-                                    color: const Color(0xFF10B981).withValues(alpha: 0.5),
+                                    color: const Color(
+                                      0xFF10B981,
+                                    ).withValues(alpha: 0.5),
                                     blurRadius: 4,
                                   ),
                                 ],
@@ -1295,16 +1557,25 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                         borderRadius: BorderRadius.circular(12),
                         child: AnimatedContainer(
                           duration: const Duration(milliseconds: 180),
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 7,
+                          ),
                           decoration: BoxDecoration(
                             color: isSelected
-                                ? const Color(0xFF6366F1).withValues(alpha: 0.15)
-                                : (isDark ? const Color(0xFF21262D) : const Color(0xFFF1F5F9)),
+                                ? const Color(
+                                    0xFF6366F1,
+                                  ).withValues(alpha: 0.15)
+                                : (isDark
+                                      ? const Color(0xFF21262D)
+                                      : const Color(0xFFF1F5F9)),
                             borderRadius: BorderRadius.circular(12),
                             border: Border.all(
                               color: isSelected
                                   ? const Color(0xFF6366F1)
-                                  : (isDark ? Colors.white.withValues(alpha: 0.08) : Colors.black.withValues(alpha: 0.06)),
+                                  : (isDark
+                                        ? Colors.white.withValues(alpha: 0.08)
+                                        : Colors.black.withValues(alpha: 0.06)),
                               width: isSelected ? 1.5 : 1.0,
                             ),
                           ),
@@ -1312,17 +1583,25 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               if (isSelected) ...[
-                                const Icon(Icons.check_rounded, size: 14, color: Color(0xFF6366F1)),
+                                const Icon(
+                                  Icons.check_rounded,
+                                  size: 14,
+                                  color: Color(0xFF6366F1),
+                                ),
                                 const SizedBox(width: 4),
                               ],
                               Text(
                                 preset,
                                 style: GoogleFonts.poppins(
                                   fontSize: 12,
-                                  fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
+                                  fontWeight: isSelected
+                                      ? FontWeight.w600
+                                      : FontWeight.w500,
                                   color: isSelected
                                       ? const Color(0xFF6366F1)
-                                      : (isDark ? Colors.white70 : Colors.black87),
+                                      : (isDark
+                                            ? Colors.white70
+                                            : Colors.black87),
                                 ),
                               ),
                             ],
@@ -1344,18 +1623,37 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                     },
                     decoration: InputDecoration(
                       hintText: 'Or type custom note...',
-                      hintStyle: GoogleFonts.poppins(fontSize: 12, color: Colors.grey),
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                      hintStyle: GoogleFonts.poppins(
+                        fontSize: 12,
+                        color: Colors.grey,
+                      ),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 10,
+                      ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
                       enabledBorder: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide(color: isDark ? Colors.white12 : Colors.grey.withValues(alpha: 0.25)),
+                        borderSide: BorderSide(
+                          color: isDark
+                              ? Colors.white12
+                              : Colors.grey.withValues(alpha: 0.25),
+                        ),
                       ),
                       focusedBorder: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(12),
-                        borderSide: const BorderSide(color: Color(0xFF6366F1), width: 1.5),
+                        borderSide: const BorderSide(
+                          color: Color(0xFF6366F1),
+                          width: 1.5,
+                        ),
                       ),
-                      prefixIcon: const Icon(Icons.edit_note_rounded, size: 20, color: Colors.grey),
+                      prefixIcon: const Icon(
+                        Icons.edit_note_rounded,
+                        size: 20,
+                        color: Colors.grey,
+                      ),
                       suffixIcon: noteController.text.isNotEmpty
                           ? IconButton(
                               icon: const Icon(Icons.clear, size: 16),
@@ -1376,11 +1674,20 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                   if (isSelfieRequired) ...[
                     if (capturedPhoto != null)
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
                         decoration: BoxDecoration(
-                          color: const Color(0xFF10B981).withValues(alpha: 0.08),
+                          color: const Color(
+                            0xFF10B981,
+                          ).withValues(alpha: 0.08),
                           borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: const Color(0xFF10B981).withValues(alpha: 0.3)),
+                          border: Border.all(
+                            color: const Color(
+                              0xFF10B981,
+                            ).withValues(alpha: 0.3),
+                          ),
                         ),
                         child: Row(
                           children: [
@@ -1408,7 +1715,10 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                                   ),
                                   Text(
                                     'Ready to submit',
-                                    style: GoogleFonts.poppins(fontSize: 11, color: Colors.grey),
+                                    style: GoogleFonts.poppins(
+                                      fontSize: 11,
+                                      color: Colors.grey,
+                                    ),
                                   ),
                                 ],
                               ),
@@ -1417,9 +1727,16 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                               onPressed: isSubmitting
                                   ? null
                                   : () async {
-                                      await handleCameraAndSubmit(ctx, setModalState);
+                                      await handleCameraAndSubmit(
+                                        ctx,
+                                        setModalState,
+                                      );
                                     },
-                              icon: const Icon(Icons.refresh_rounded, size: 15, color: Color(0xFF6366F1)),
+                              icon: const Icon(
+                                Icons.refresh_rounded,
+                                size: 15,
+                                color: Color(0xFF6366F1),
+                              ),
                               label: Text(
                                 'Retake',
                                 style: GoogleFonts.poppins(
@@ -1441,15 +1758,28 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                               },
                         borderRadius: BorderRadius.circular(12),
                         child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
                           decoration: BoxDecoration(
-                            color: const Color(0xFF6366F1).withValues(alpha: 0.06),
+                            color: const Color(
+                              0xFF6366F1,
+                            ).withValues(alpha: 0.06),
                             borderRadius: BorderRadius.circular(12),
-                            border: Border.all(color: const Color(0xFF6366F1).withValues(alpha: 0.2)),
+                            border: Border.all(
+                              color: const Color(
+                                0xFF6366F1,
+                              ).withValues(alpha: 0.2),
+                            ),
                           ),
                           child: Row(
                             children: [
-                              const Icon(Icons.camera_alt_outlined, size: 16, color: Color(0xFF6366F1)),
+                              const Icon(
+                                Icons.camera_alt_outlined,
+                                size: 16,
+                                color: Color(0xFF6366F1),
+                              ),
                               const SizedBox(width: 8),
                               Expanded(
                                 child: Text(
@@ -1484,8 +1814,12 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                       foregroundColor: Colors.white,
                       elevation: 0,
                       padding: const EdgeInsets.symmetric(vertical: 14),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                      disabledBackgroundColor: const Color(0xFF6366F1).withValues(alpha: 0.5),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      disabledBackgroundColor: const Color(
+                        0xFF6366F1,
+                      ).withValues(alpha: 0.5),
                     ),
                     child: isSubmitting
                         ? Row(
@@ -1494,12 +1828,18 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                               const SizedBox(
                                 width: 18,
                                 height: 18,
-                                child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
                               ),
                               const SizedBox(width: 10),
                               Text(
                                 'Recording Checkpoint...',
-                                style: GoogleFonts.poppins(fontSize: 14, fontWeight: FontWeight.w600),
+                                style: GoogleFonts.poppins(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                             ],
                           )
@@ -1533,7 +1873,12 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
       ),
     );
   }
-  Widget _buildActionButtons(BuildContext context, bool isCheckedIn, bool isViewingToday) {
+
+  Widget _buildActionButtons(
+    BuildContext context,
+    bool isCheckedIn,
+    bool isViewingToday,
+  ) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Column(
@@ -1543,7 +1888,9 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
             margin: const EdgeInsets.only(bottom: 8),
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             decoration: BoxDecoration(
-              color: isDark ? const Color(0xFF1E1E38).withValues(alpha: 0.6) : const Color(0xFFEEF2FF),
+              color: isDark
+                  ? const Color(0xFF1E1E38).withValues(alpha: 0.6)
+                  : const Color(0xFFEEF2FF),
               borderRadius: BorderRadius.circular(10),
               border: Border.all(
                 color: const Color(0xFF4F46E5).withValues(alpha: 0.25),
@@ -1551,7 +1898,11 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
             ),
             child: Row(
               children: [
-                const Icon(Icons.info_outline_rounded, size: 16, color: Color(0xFF4F46E5)),
+                const Icon(
+                  Icons.info_outline_rounded,
+                  size: 16,
+                  color: Color(0xFF4F46E5),
+                ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
@@ -1559,7 +1910,9 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                     style: GoogleFonts.poppins(
                       fontSize: 11,
                       fontWeight: FontWeight.w500,
-                      color: isDark ? const Color(0xFFC7D2FE) : const Color(0xFF3730A3),
+                      color: isDark
+                          ? const Color(0xFFC7D2FE)
+                          : const Color(0xFF3730A3),
                     ),
                   ),
                 ),
@@ -1572,37 +1925,62 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
           label: 'Time In',
           subLabel: !isViewingToday
               ? 'Disabled for past dates'
-              : (isCheckedIn ? 'You are currently timed in' : 'Start shift for today'),
+              : (isCheckedIn
+                    ? 'You are currently timed in'
+                    : 'Start shift for today'),
           icon: Icons.arrow_forward_rounded,
           color: const Color(0xFF10B981),
-          isActive: isViewingToday && !isCheckedIn, 
+          isActive: isViewingToday && !isCheckedIn,
           isLoading: _isTimeInProcessing,
           onTap: () async {
             if (isCheckedIn) {
-              final attProvider = Provider.of<AttendanceProvider>(this.context, listen: false);
-              await attProvider.fetchRecords(DateTime.now(), forceRefresh: true, silentRefresh: true);
+              final attProvider = Provider.of<AttendanceProvider>(
+                this.context,
+                listen: false,
+              );
+              await attProvider.fetchRecords(
+                DateTime.now(),
+                forceRefresh: true,
+                silentRefresh: true,
+              );
               if (!attProvider.isCheckedInToday && mounted) {
                 _handleAttendanceAction(true);
                 return;
               }
               if (mounted) {
-                this.context.showToast("You are already timed in. To clock out, tap Time Out below.", isWarning: true);
+                this.context.showToast(
+                  "You are already timed in. To clock out, tap Time Out below.",
+                  isWarning: true,
+                );
               }
             } else {
               _handleAttendanceAction(true);
             }
           },
           onDisabledTap: !isViewingToday
-              ? () => context.showToast("Time In is only allowed for today's date.", isWarning: true)
+              ? () => context.showToast(
+                  "Time In is only allowed for today's date.",
+                  isWarning: true,
+                )
               : () async {
                   // Healing recovery: if user is on today and taps Time In while the UI thinks they are checked in
                   // (due to a race condition or stale cache), perform a forced live check with the server.
-                  final attProvider = Provider.of<AttendanceProvider>(this.context, listen: false);
-                  await attProvider.fetchRecords(DateTime.now(), forceRefresh: true, silentRefresh: true);
+                  final attProvider = Provider.of<AttendanceProvider>(
+                    this.context,
+                    listen: false,
+                  );
+                  await attProvider.fetchRecords(
+                    DateTime.now(),
+                    forceRefresh: true,
+                    silentRefresh: true,
+                  );
                   if (!attProvider.isCheckedInToday && mounted) {
                     _handleAttendanceAction(true);
                   } else if (mounted) {
-                    this.context.showToast("You are already timed in. To clock out, tap Time Out below.", isWarning: true);
+                    this.context.showToast(
+                      "You are already timed in. To clock out, tap Time Out below.",
+                      isWarning: true,
+                    );
                   }
                 },
         ),
@@ -1612,16 +1990,25 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
           label: 'Time Out',
           subLabel: !isViewingToday
               ? 'Disabled for past dates'
-              : (isCheckedIn ? 'End current shift & clock out' : 'No active session'),
+              : (isCheckedIn
+                    ? 'End current shift & clock out'
+                    : 'No active session'),
           icon: Icons.logout_rounded,
           color: const Color(0xFFEF4444),
-          isActive: isViewingToday && isCheckedIn, 
+          isActive: isViewingToday && isCheckedIn,
           isLoading: _isTimeOutProcessing,
           onTap: () async {
             if (!isCheckedIn) {
               // Smart check: maybe the user timed in on another device/tab or cache was stale?
-              final attProvider = Provider.of<AttendanceProvider>(this.context, listen: false);
-              await attProvider.fetchRecords(DateTime.now(), forceRefresh: true, silentRefresh: true);
+              final attProvider = Provider.of<AttendanceProvider>(
+                this.context,
+                listen: false,
+              );
+              await attProvider.fetchRecords(
+                DateTime.now(),
+                forceRefresh: true,
+                silentRefresh: true,
+              );
               if (attProvider.isCheckedInToday) {
                 if (mounted) {
                   setState(() => _selectedDate = DateTime.now());
@@ -1630,14 +2017,20 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                 return;
               }
               if (mounted) {
-                this.context.showToast("No active session found to clock out. Please Time In first.", isWarning: true);
+                this.context.showToast(
+                  "No active session found to clock out. Please Time In first.",
+                  isWarning: true,
+                );
               }
             } else {
               _handleAttendanceAction(false);
             }
           },
           onDisabledTap: !isViewingToday
-              ? () => context.showToast("Time Out is only allowed for today's date.", isWarning: true)
+              ? () => context.showToast(
+                  "Time Out is only allowed for today's date.",
+                  isWarning: true,
+                )
               : null,
         ),
         const SizedBox(height: 7),
@@ -1649,12 +2042,19 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
               : (isCheckedIn ? 'Mark your current location' : 'Time in first'),
           icon: Icons.location_on_rounded,
           color: const Color(0xFF6366F1),
-          isActive: isViewingToday && isCheckedIn, 
+          isActive: isViewingToday && isCheckedIn,
           isLoading: _isCheckpointProcessing,
           onTap: () async {
             if (!isCheckedIn) {
-              final attProvider = Provider.of<AttendanceProvider>(this.context, listen: false);
-              await attProvider.fetchRecords(DateTime.now(), forceRefresh: true, silentRefresh: true);
+              final attProvider = Provider.of<AttendanceProvider>(
+                this.context,
+                listen: false,
+              );
+              await attProvider.fetchRecords(
+                DateTime.now(),
+                forceRefresh: true,
+                silentRefresh: true,
+              );
               if (attProvider.isCheckedInToday) {
                 if (mounted) {
                   setState(() => _selectedDate = DateTime.now());
@@ -1663,21 +2063,28 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                 return;
               }
               if (mounted) {
-                this.context.showToast('Please check in first to mark a checkpoint.', isWarning: true);
+                this.context.showToast(
+                  'Please check in first to mark a checkpoint.',
+                  isWarning: true,
+                );
               }
             } else {
               _showCheckpointModal();
             }
           },
           onDisabledTap: !isViewingToday
-              ? () => context.showToast("Checkpoints can only be marked for today's date.", isWarning: true)
+              ? () => context.showToast(
+                  "Checkpoints can only be marked for today's date.",
+                  isWarning: true,
+                )
               : null,
         ),
       ],
     );
   }
 
-  Widget _buildLargeActionButton(BuildContext context, {
+  Widget _buildLargeActionButton(
+    BuildContext context, {
     required String label,
     required String subLabel,
     required IconData icon,
@@ -1702,14 +2109,19 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
             onTap: canTap ? (isActive ? onTap : onDisabledTap) : null,
             borderRadius: BorderRadius.circular(14),
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8.5),
+              padding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 8.5,
+              ),
               child: Row(
                 children: [
                   Container(
                     width: 38,
                     height: 38,
                     decoration: BoxDecoration(
-                      color: (isActive || isLoading) ? color.withValues(alpha: 0.15) : Colors.grey.withValues(alpha: 0.1),
+                      color: (isActive || isLoading)
+                          ? color.withValues(alpha: 0.15)
+                          : Colors.grey.withValues(alpha: 0.1),
                       shape: BoxShape.circle,
                     ),
                     child: isLoading
@@ -1721,9 +2133,9 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                             ),
                           )
                         : Icon(
-                            icon, 
-                            color: isActive ? color : Colors.grey, 
-                            size: 20
+                            icon,
+                            color: isActive ? color : Colors.grey,
+                            size: 20,
                           ),
                   ),
                   const SizedBox(width: 10),
@@ -1734,20 +2146,24 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Text(
-                          label, 
+                          label,
                           style: GoogleFonts.poppins(
-                            fontSize: 14, 
-                            fontWeight: FontWeight.w600, 
-                            color: isDark 
-                                ? (isActive || isLoading ? Colors.white : Colors.white38) 
-                                : (isActive || isLoading ? Colors.black87 : Colors.black38),
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                            color: isDark
+                                ? (isActive || isLoading
+                                      ? Colors.white
+                                      : Colors.white38)
+                                : (isActive || isLoading
+                                      ? Colors.black87
+                                      : Colors.black38),
                           ),
                         ),
                         const SizedBox(height: 1),
                         Text(
-                          isLoading ? 'Processing punch...' : subLabel, 
+                          isLoading ? 'Processing punch...' : subLabel,
                           style: GoogleFonts.poppins(
-                            fontSize: 10, 
+                            fontSize: 10,
                             color: Colors.grey,
                             fontWeight: FontWeight.w500,
                           ),
@@ -1756,11 +2172,15 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                     ),
                   ),
                   Icon(
-                    Icons.chevron_right, 
+                    Icons.chevron_right,
                     size: 18,
-                    color: isDark 
-                        ? (isActive && !isLoading ? Colors.white38 : Colors.white10) 
-                        : (isActive && !isLoading ? Colors.grey[400] : Colors.grey[200]),
+                    color: isDark
+                        ? (isActive && !isLoading
+                              ? Colors.white38
+                              : Colors.white10)
+                        : (isActive && !isLoading
+                              ? Colors.grey[400]
+                              : Colors.grey[200]),
                   ),
                 ],
               ),
@@ -1773,7 +2193,7 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
 
   Widget _buildSelectDateHeader(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    
+
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
@@ -1815,7 +2235,7 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
     final todayStr = DateFormat('yyyy-MM-dd').format(DateTime.now());
     final selectedStr = DateFormat('yyyy-MM-dd').format(_selectedDate);
     final dates = _generateScrollerDates();
-    
+
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
       physics: const BouncingScrollPhysics(),
@@ -1826,7 +2246,7 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
           final isToday = dateStr == todayStr;
           final dayName = DateFormat('EEE').format(date).toUpperCase();
           final dayNum = date.day.toString();
-          
+
           return Padding(
             padding: const EdgeInsets.only(right: 8),
             child: InkWell(
@@ -1852,31 +2272,33 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                   color: isSelected
                       ? null
                       : (Theme.of(context).brightness == Brightness.dark
-                          ? const Color(0xFF161B22)
-                          : Colors.white),
+                            ? const Color(0xFF161B22)
+                            : Colors.white),
                   borderRadius: BorderRadius.circular(12),
                   border: Border.all(
                     color: isSelected
                         ? const Color(0xFF6366F1)
                         : (Theme.of(context).brightness == Brightness.dark
-                            ? Colors.white.withValues(alpha: 0.05)
-                            : Colors.black12),
+                              ? Colors.white.withValues(alpha: 0.05)
+                              : Colors.black12),
                     width: 1.2,
                   ),
                   boxShadow: isSelected
                       ? [
                           BoxShadow(
-                            color: const Color(0xFF4F46E5).withValues(alpha: 0.3),
+                            color: const Color(
+                              0xFF4F46E5,
+                            ).withValues(alpha: 0.3),
                             blurRadius: 8,
                             offset: const Offset(0, 3),
-                          )
+                          ),
                         ]
                       : [
                           const BoxShadow(
                             color: Colors.black12,
                             blurRadius: 3,
                             offset: Offset(0, 1),
-                          )
+                          ),
                         ],
                 ),
                 child: Stack(
@@ -1904,9 +2326,10 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                             fontWeight: FontWeight.w600,
                             color: isSelected
                                 ? Colors.white
-                                : (Theme.of(context).brightness == Brightness.dark
-                                    ? Colors.white
-                                    : Colors.black87),
+                                : (Theme.of(context).brightness ==
+                                          Brightness.dark
+                                      ? Colors.white
+                                      : Colors.black87),
                           ),
                         ),
                       ],
@@ -1933,12 +2356,15 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
     );
   }
 
-  Widget _buildLogsHeader(BuildContext context, List<AttendanceRecord> records) {
+  Widget _buildLogsHeader(
+    BuildContext context,
+    List<AttendanceRecord> records,
+  ) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final todayStr = DateFormat('yyyy-MM-dd').format(DateTime.now());
     final selectedStr = DateFormat('yyyy-MM-dd').format(_selectedDate);
     final isToday = todayStr == selectedStr;
-    
+
     final title = isToday
         ? "TODAY'S LOGS"
         : "LOGS FOR ${DateFormat('MMM dd').format(_selectedDate).toUpperCase()}";
@@ -1986,10 +2412,12 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
             ),
           ],
         ),
-        
+
         InkWell(
           onTap: () {
-            final attendanceId = records.isNotEmpty ? records.first.attendanceId : null;
+            final attendanceId = records.isNotEmpty
+                ? records.first.attendanceId
+                : null;
             CorrectionRequestDialogMobile.show(
               context,
               date: _selectedDate,
@@ -2054,7 +2482,9 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
             ),
             const SizedBox(height: 10),
             Text(
-              isToday ? 'No records found for today' : 'No records found for this date',
+              isToday
+                  ? 'No records found for today'
+                  : 'No records found for this date',
               style: GoogleFonts.poppins(
                 fontSize: 13,
                 fontWeight: FontWeight.w600,
@@ -2066,16 +2496,26 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
               onTap: () async {
                 await _fetchRecords(force: true);
                 if (context.mounted) {
-                  context.showToast('Checked server for latest status', isSuccess: true);
+                  context.showToast(
+                    'Checked server for latest status',
+                    isSuccess: true,
+                  );
                 }
               },
               borderRadius: BorderRadius.circular(8),
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 4,
+                ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Icon(Icons.refresh_rounded, size: 14, color: Color(0xFF4F46E5)),
+                    const Icon(
+                      Icons.refresh_rounded,
+                      size: 14,
+                      color: Color(0xFF4F46E5),
+                    ),
                     const SizedBox(width: 4),
                     Text(
                       'Check with server',
@@ -2101,7 +2541,7 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
       final dt = DateTime.parse(isoTime).toLocal();
       return DateFormat('hh:mm a').format(dt);
     } catch (e) {
-      return 'Err'; 
+      return 'Err';
     }
   }
 
@@ -2146,13 +2586,18 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                 ),
               ),
               // Avatar (Only if image is present)
-              if (record.timeInImage != null && record.timeInImage!.trim().isNotEmpty) ...[
+              if (record.timeInImage != null &&
+                  record.timeInImage!.trim().isNotEmpty) ...[
                 const SizedBox(width: 6),
-                _buildAvatar(context, record.timeInImage, title: "Time In Selfie"),
+                _buildAvatar(
+                  context,
+                  record.timeInImage,
+                  title: "Time In Selfie",
+                ),
               ],
             ],
           ),
-          
+
           // Row 2: Time Out / Active State
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -2204,9 +2649,15 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                       ),
               ),
               // Avatar (Only if checked out and image is present)
-              if (record.timeOut != null && record.timeOutImage != null && record.timeOutImage!.trim().isNotEmpty) ...[
+              if (record.timeOut != null &&
+                  record.timeOutImage != null &&
+                  record.timeOutImage!.trim().isNotEmpty) ...[
                 const SizedBox(width: 6),
-                _buildAvatar(context, record.timeOutImage, title: "Time Out Selfie"),
+                _buildAvatar(
+                  context,
+                  record.timeOutImage,
+                  title: "Time Out Selfie",
+                ),
               ],
             ],
           ),
@@ -2233,10 +2684,16 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                       Container(
                         padding: const EdgeInsets.all(5),
                         decoration: BoxDecoration(
-                          color: const Color(0xFF6366F1).withValues(alpha: 0.12),
+                          color: const Color(
+                            0xFF6366F1,
+                          ).withValues(alpha: 0.12),
                           borderRadius: BorderRadius.circular(6),
                         ),
-                        child: const Icon(Icons.location_on_rounded, size: 14, color: Color(0xFF6366F1)),
+                        child: const Icon(
+                          Icons.location_on_rounded,
+                          size: 14,
+                          color: Color(0xFF6366F1),
+                        ),
                       ),
                       const SizedBox(width: 8),
                       Text(
@@ -2255,11 +2712,12 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                     final index = entry.key;
                     final cp = entry.value;
                     final timeStr = _formatTime(cp.time);
-                    final locStr = (cp.address != null && cp.address!.isNotEmpty)
+                    final locStr =
+                        (cp.address != null && cp.address!.isNotEmpty)
                         ? cp.address!
                         : (cp.latitude != null && cp.longitude != null)
-                            ? '${cp.latitude!.toStringAsFixed(4)}, ${cp.longitude!.toStringAsFixed(4)}'
-                            : 'Location recorded';
+                        ? '${cp.latitude!.toStringAsFixed(4)}, ${cp.longitude!.toStringAsFixed(4)}'
+                        : 'Location recorded';
 
                     return Padding(
                       padding: EdgeInsets.only(top: index == 0 ? 0 : 8),
@@ -2271,7 +2729,9 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                             height: 18,
                             margin: const EdgeInsets.only(top: 2),
                             decoration: BoxDecoration(
-                              color: const Color(0xFF6366F1).withValues(alpha: 0.15),
+                              color: const Color(
+                                0xFF6366F1,
+                              ).withValues(alpha: 0.15),
                               shape: BoxShape.circle,
                             ),
                             alignment: Alignment.center,
@@ -2296,18 +2756,28 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                                       style: GoogleFonts.poppins(
                                         fontSize: 12,
                                         fontWeight: FontWeight.w600,
-                                        color: Theme.of(context).brightness == Brightness.dark
+                                        color:
+                                            Theme.of(context).brightness ==
+                                                Brightness.dark
                                             ? Colors.white
                                             : Colors.black87,
                                       ),
                                     ),
-                                    if (cp.imageUrl != null && cp.imageUrl!.isNotEmpty) ...[
+                                    if (cp.imageUrl != null &&
+                                        cp.imageUrl!.isNotEmpty) ...[
                                       const SizedBox(width: 6),
                                       Container(
-                                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 1.5,
+                                        ),
                                         decoration: BoxDecoration(
-                                          color: const Color(0xFF10B981).withValues(alpha: 0.12),
-                                          borderRadius: BorderRadius.circular(4),
+                                          color: const Color(
+                                            0xFF10B981,
+                                          ).withValues(alpha: 0.12),
+                                          borderRadius: BorderRadius.circular(
+                                            4,
+                                          ),
                                         ),
                                         child: Text(
                                           'Selfie',
@@ -2338,7 +2808,9 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                                     style: GoogleFonts.poppins(
                                       fontSize: 10.5,
                                       fontStyle: FontStyle.italic,
-                                      color: Theme.of(context).brightness == Brightness.dark
+                                      color:
+                                          Theme.of(context).brightness ==
+                                              Brightness.dark
                                           ? Colors.white70
                                           : Colors.black54,
                                     ),
@@ -2347,9 +2819,14 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
                               ],
                             ),
                           ),
-                          if (cp.imageUrl != null && cp.imageUrl!.isNotEmpty) ...[
+                          if (cp.imageUrl != null &&
+                              cp.imageUrl!.isNotEmpty) ...[
                             const SizedBox(width: 8),
-                            _buildAvatar(context, cp.imageUrl, title: "Checkpoint #${index + 1} Photo"),
+                            _buildAvatar(
+                              context,
+                              cp.imageUrl,
+                              title: "Checkpoint #${index + 1} Photo",
+                            ),
                           ],
                         ],
                       ),
@@ -2364,94 +2841,119 @@ class _MarkAttendanceMobileState extends State<MarkAttendanceMobile> with Widget
     );
   }
 
-  Widget _buildTimeInfo(BuildContext context, {required String time, required String location}) {
+  Widget _buildTimeInfo(
+    BuildContext context, {
+    required String time,
+    required String location,
+  }) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          time, 
+          time,
           style: GoogleFonts.poppins(
-            fontSize: 13, 
+            fontSize: 13,
             fontWeight: FontWeight.w600,
-            color: Theme.of(context).brightness == Brightness.dark ? Colors.white : Colors.black87
-          )
+            color: Theme.of(context).brightness == Brightness.dark
+                ? Colors.white
+                : Colors.black87,
+          ),
         ),
         const SizedBox(height: 4),
         Text(
-          location, 
+          location,
           style: GoogleFonts.poppins(
-            fontSize: 11, 
-            color: Colors.grey, 
-            height: 1.3
-          )
+            fontSize: 11,
+            color: Colors.grey,
+            height: 1.3,
+          ),
         ),
       ],
     );
   }
 
-  Widget _buildAvatar(BuildContext context, String? imageUrl, {String title = "Attendance Image"}) {
-      if (imageUrl == null || imageUrl.trim().isEmpty) {
-        return const SizedBox.shrink();
-      }
+  Widget _buildAvatar(
+    BuildContext context,
+    String? imageUrl, {
+    String title = "Attendance Image",
+  }) {
+    if (imageUrl == null || imageUrl.trim().isEmpty) {
+      return const SizedBox.shrink();
+    }
 
-      final cleanUrl = imageUrl.trim();
+    final cleanUrl = imageUrl.trim();
 
-      return InkWell(
-        borderRadius: BorderRadius.circular(10),
-        onTap: () => InteractiveImageViewerDialog.show(context, cleanUrl, title: title),
-        child: Container(
-          width: 44,
-          height: 44,
-          clipBehavior: Clip.antiAlias,
-          decoration: BoxDecoration(
-            color: Colors.black,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: const Color(0xFF6366F1).withValues(alpha: 0.3), width: 1.2),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.1),
-                blurRadius: 4,
-                offset: const Offset(0, 2),
-              ),
-            ],
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: () =>
+          InteractiveImageViewerDialog.show(context, cleanUrl, title: title),
+      child: Container(
+        width: 44,
+        height: 44,
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: Colors.black,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: const Color(0xFF6366F1).withValues(alpha: 0.3),
+            width: 1.2,
           ),
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              CachedNetworkImage(
-                imageUrl: cleanUrl,
-                fit: BoxFit.cover,
-                placeholder: (context, url) => const Center(
-                  child: SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF6366F1)),
-                  ),
-                ),
-                errorWidget: (context, url, err) => Image.network(
-                  cleanUrl,
-                  fit: BoxFit.cover,
-                  errorBuilder: (ctx, e, st) => const Center(
-                    child: Icon(Icons.broken_image_rounded, color: Colors.white54, size: 20),
-                  ),
-                ),
-              ),
-              Positioned(
-                bottom: 2,
-                right: 2,
-                child: Container(
-                  padding: const EdgeInsets.all(2),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.6),
-                    shape: BoxShape.circle,
-                  ),
-                  child: const Icon(Icons.remove_red_eye, size: 10, color: Colors.white70),
-                ),
-              ),
-            ],
-          ),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.1),
+              blurRadius: 4,
+              offset: const Offset(0, 2),
+            ),
+          ],
         ),
-      );
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            CachedNetworkImage(
+              imageUrl: cleanUrl,
+              fit: BoxFit.cover,
+              placeholder: (context, url) => const Center(
+                child: SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Color(0xFF6366F1),
+                  ),
+                ),
+              ),
+              errorWidget: (context, url, err) => Image.network(
+                cleanUrl,
+                fit: BoxFit.cover,
+                errorBuilder: (ctx, e, st) => const Center(
+                  child: Icon(
+                    Icons.broken_image_rounded,
+                    color: Colors.white54,
+                    size: 20,
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              bottom: 2,
+              right: 2,
+              child: Container(
+                padding: const EdgeInsets.all(2),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.6),
+                  shape: BoxShape.circle,
+                ),
+                child: const Icon(
+                  Icons.remove_red_eye,
+                  size: 10,
+                  color: Colors.white70,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 
@@ -2476,10 +2978,12 @@ class DashedRectPainter extends CustomPainter {
       ..style = PaintingStyle.stroke;
 
     final path = Path()
-      ..addRRect(RRect.fromRectAndRadius(
-        Rect.fromLTWH(0, 0, size.width, size.height),
-        Radius.circular(radius),
-      ));
+      ..addRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(0, 0, size.width, size.height),
+          Radius.circular(radius),
+        ),
+      );
 
     final dashPath = Path();
     double distance = 0.0;

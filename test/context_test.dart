@@ -1,5 +1,10 @@
+import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:flutter_application/shared/constants/api_constants.dart';
 import 'package:flutter_application/shared/models/context_models.dart';
+import 'package:flutter_application/shared/services/context_service.dart';
+import 'package:flutter_application/shared/services/context_storage.dart';
 import 'package:flutter_application/shared/services/update_policy.dart';
 
 void main() {
@@ -121,6 +126,149 @@ void main() {
       // Distance calculation verification
       expect(loc.locationId, 1);
       expect(loc.radiusMeters, 100.0);
+    });
+  });
+
+  group('ContextService Protocol & Reactivity Tests', () {
+    test('ApiConstants match backend /context/* routes', () {
+      expect(ApiConstants.contextSystem, '/context/system');
+      expect(ApiConstants.contextMe, '/context/me');
+      expect(ApiConstants.contextSync, '/context/sync');
+    });
+
+    test('EffectiveShift parses extended timing and buffer fields', () {
+      final shift = EffectiveShift.fromJson({
+        'shiftId': 7,
+        'name': 'Day Shift',
+        'date': '2026-12-05',
+        'startTime': '09:30',
+        'endTime': '18:30',
+        'graceMinutes': 15,
+        'earlyBufferMinutes': 45,
+        'lateCheckoutBufferMinutes': 20,
+        'correctionDeadline': 14,
+        'checkpointRequirements': {'enabled': true, 'selfie': true},
+        'overtime': {'enabled': true, 'threshold': 9.0},
+      });
+      expect(shift.startTime, '09:30');
+      expect(shift.graceMinutes, 15);
+      expect(shift.earlyBufferMinutes, 45);
+      expect(shift.lateCheckoutBufferMinutes, 20);
+      expect(shift.correctionDeadline, 14);
+      expect(shift.checkpointRequirements['selfie'], isTrue);
+      expect(shift.overtime['enabled'], isTrue);
+    });
+
+    test('ContextService hydrates baseline, applies _contextDelta and Socket inline updates monotonically, and fails open', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final storage = ContextStorage(prefs);
+      await storage.init();
+
+      bool shouldFailNetwork = false;
+      final dio = Dio(BaseOptions(baseUrl: 'https://example.invalid/api'));
+      dio.interceptors.add(
+        InterceptorsWrapper(
+          onRequest: (options, handler) {
+            if (shouldFailNetwork) {
+              return handler.reject(
+                DioException(requestOptions: options, type: DioExceptionType.connectionError),
+              );
+            }
+            if (options.path == ApiConstants.contextMe) {
+              return handler.resolve(
+                Response(
+                  requestOptions: options,
+                  statusCode: 200,
+                  data: {
+                    'ok': true,
+                    'epoch': 1,
+                    'versions': {'e': 1, 's': 2, 'o': 3, 'u': 4},
+                    'slices': {
+                      's': {'captchaEnabled': false},
+                      'o': {'orgId': 1, 'orgName': 'Acme', 'timezone': 'Asia/Kolkata'},
+                      'u': {
+                        'userId': 42,
+                        'orgId': 1,
+                        'effectiveShift': {
+                          'shiftId': 10,
+                          'name': 'Morning',
+                          'date': '2026-12-05',
+                          'startTime': '09:00',
+                          'endTime': '18:00',
+                          'graceMinutes': 10,
+                        },
+                        'assignedLocations': const [],
+                      },
+                    },
+                  },
+                ),
+              );
+            }
+            return handler.resolve(Response(requestOptions: options, statusCode: 304));
+          },
+        ),
+      );
+
+      final service = ContextService(storage: storage, dioProvider: () => dio);
+      await service.onIdentityChanged(42, 1);
+
+      expect(service.epoch, 1);
+      expect(service.systemVersion, 2);
+      expect(service.orgVersion, 3);
+      expect(service.userVersion, 4);
+      expect(service.effectiveShift?.startTime, '09:00');
+
+      // Apply HTTP _contextDelta pushing u=5 (09:30) and stale s=1 (must be ignored)
+      service.applyDelta({
+        'epoch': 1,
+        'versions': {'e': 1, 's': 1, 'o': 3, 'u': 5},
+        'slices': {
+          's': {'captchaEnabled': true},
+          'u': {
+            'userId': 42,
+            'orgId': 1,
+            'effectiveShift': {
+              'shiftId': 10,
+              'name': 'Updated Morning',
+              'date': '2026-12-05',
+              'startTime': '09:30',
+              'endTime': '18:30',
+              'graceMinutes': 15,
+            },
+            'assignedLocations': const [],
+          },
+        },
+      });
+      expect(service.systemVersion, 2);
+      expect(service.userVersion, 5);
+      expect(service.effectiveShift?.startTime, '09:30');
+
+      // Apply Socket.IO 'context:inline' shape pushing u=6 (10:00)
+      service.applyDelta({
+        'scope': 'u',
+        'entityId': 42,
+        'version': 6,
+        'slice': {
+          'userId': 42,
+          'orgId': 1,
+          'effectiveShift': {
+            'shiftId': 10,
+            'name': 'Live Shift',
+            'date': '2026-12-05',
+            'startTime': '10:00',
+            'endTime': '19:00',
+            'graceMinutes': 15,
+          },
+          'assignedLocations': const [],
+        },
+      });
+      expect(service.userVersion, 6);
+      expect(service.effectiveShift?.startTime, '10:00');
+
+      // Ensure pre-attendance sync never throws even if network/context fails
+      shouldFailNetwork = true;
+      await service.ensureSyncedBeforeAttendance(force: true);
     });
   });
 }

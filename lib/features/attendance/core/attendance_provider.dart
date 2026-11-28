@@ -61,8 +61,16 @@ class AttendanceProvider with ChangeNotifier {
     _attendanceService = AttendanceService(_authService.dio);
     _lastUserId = _authService.user?.employeeId;
     _authService.addListener(_onAuthChanged);
+    _contextService?.addListener(_onContextChanged);
     // Kick off policy + missed punch check on construction
     _initShiftPolicyAndMissedPunch();
+  }
+
+  void _onContextChanged() {
+    fetchShiftPolicy().then((_) {
+      _scheduleShiftStartNotification();
+      _scheduleShiftEndNotification();
+    }).catchError((_) {});
   }
 
   void _onAuthChanged() {
@@ -82,6 +90,7 @@ class AttendanceProvider with ChangeNotifier {
     _syncTimer1?.cancel();
     _syncTimer2?.cancel();
     _authService.removeListener(_onAuthChanged);
+    _contextService?.removeListener(_onContextChanged);
     super.dispose();
   }
 
@@ -209,17 +218,29 @@ class AttendanceProvider with ChangeNotifier {
         startTime: contextShift.startTime,
         endTime: contextShift.endTime,
         gracePeriodMins: contextShift.graceMinutes,
-        isOvertimeEnabled: false,
-        overtimeThresholdHours: 8.0,
+        isOvertimeEnabled: contextShift.overtime['enabled'] == true,
+        overtimeThresholdHours: (contextShift.overtime['threshold'] as num?)?.toDouble() ?? 8.0,
         policyRules: {
+          'shift_timing': {
+            'start_time': contextShift.startTime,
+            'end_time': contextShift.endTime,
+          },
+          'grace_period': {'minutes': contextShift.graceMinutes},
+          'overtime': contextShift.overtime,
           'entry_requirements': contextShift.entryRequirements,
           'exit_requirements': contextShift.exitRequirements,
           'crosses_midnight': contextShift.crossesMidnight,
         },
       );
       if (_shiftPolicy?.id != policy.id ||
+          _shiftPolicy?.name != policy.name ||
           _shiftPolicy?.startTime != policy.startTime ||
-          _shiftPolicy?.endTime != policy.endTime) {
+          _shiftPolicy?.endTime != policy.endTime ||
+          _shiftPolicy?.gracePeriodMins != policy.gracePeriodMins ||
+          _shiftPolicy?.entrySelfie != policy.entrySelfie ||
+          _shiftPolicy?.exitSelfie != policy.exitSelfie ||
+          _shiftPolicy?.entryGeofence != policy.entryGeofence ||
+          _shiftPolicy?.exitGeofence != policy.exitGeofence) {
         _shiftPolicy = policy;
         notifyListeners();
       }
@@ -645,6 +666,8 @@ class AttendanceProvider with ChangeNotifier {
     double? accuracy,
     String? note,
     File? imageFile,
+    String? clientGeofenceResult,
+    int? contextUserVersion,
   }) async {
     try {
       final result = await _attendanceService.markCheckpoint(
@@ -653,6 +676,8 @@ class AttendanceProvider with ChangeNotifier {
         accuracy: accuracy,
         note: note,
         imageFile: imageFile,
+        clientGeofenceResult: clientGeofenceResult,
+        contextUserVersion: contextUserVersion ?? _contextService?.userVersion,
       );
       // Force refresh today's records so the new checkpoint appears in Today's Logs immediately
       await fetchRecords(DateTime.now(), forceRefresh: true, silentRefresh: true);
