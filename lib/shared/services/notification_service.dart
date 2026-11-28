@@ -7,6 +7,7 @@ import 'package:socket_io_client/socket_io_client.dart' as IO;
 import 'package:flutter_application/shared/constants/api_constants.dart';
 import 'package:flutter_application/shared/models/notification_model.dart';
 import 'package:flutter_application/shared/services/auth_service.dart';
+import 'package:flutter_application/shared/services/context_service.dart';
 import 'package:flutter_application/shared/services/socket_service.dart';
 import 'package:flutter_application/shared/widgets/toast_helper.dart';
 import 'package:flutter_application/shared/navigation/navigation_controller.dart';
@@ -15,6 +16,7 @@ class NotificationService extends ChangeNotifier {
   final Dio _dio;
   final AuthService _authService;
   SocketService? _socketService;
+  ContextService? _contextService;
   
   List<NotificationModel> _notifications = [];
   int _unreadCount = 0;
@@ -40,7 +42,8 @@ class NotificationService extends ChangeNotifier {
   final Set<int> _processedNotificationIds = {};
   IO.Socket? _lastSubscribedSocket;
 
-  NotificationService(this._authService, [this._socketService]) : _dio = _authService.dio {
+  NotificationService(this._authService, [this._socketService, this._contextService])
+      : _dio = _authService.dio {
     initializeFCM();
     _listenToSocket();
   }
@@ -149,6 +152,13 @@ class NotificationService extends ChangeNotifier {
           notifyListeners();
         }
 
+        // Subscribe to broadcast system/epoch context topic (only updated builds subscribe)
+        try {
+          await messaging.subscribeToTopic('ctx-all');
+        } catch (e) {
+          debugPrint('FCM: Topic subscription warning (ctx-all): $e');
+        }
+
         // Listen for token refreshes
         messaging.onTokenRefresh.listen((newToken) async {
           _fcmToken = newToken;
@@ -164,6 +174,15 @@ class NotificationService extends ChangeNotifier {
       // When the app is open, FCM does NOT show a system notification automatically.
       // We use flutter_local_notifications to show a heads-up banner, just like WhatsApp.
       FirebaseMessaging.onMessage.listen((RemoteMessage message) {
+        // Intercept silent Context API bump pushes before user notification handling
+        if (message.data['type'] == 'CONTEXT_BUMP') {
+          final scope = message.data['scope']?.toString();
+          final rawVer = message.data['version'];
+          final ver = rawVer is int ? rawVer : int.tryParse(rawVer?.toString() ?? '');
+          _contextService?.noteRemoteBump(scope, ver);
+          return;
+        }
+
         debugPrint('FCM Foreground: ${message.notification?.title}');
 
         final rawId = message.data['notification_id'] ?? message.data['notificationId'] ?? message.data['id'];
@@ -249,6 +268,8 @@ class NotificationService extends ChangeNotifier {
         data: {
           'token': token,
           'device_type': Platform.isIOS ? 'ios' : 'android',
+          'app_version': AuthService.cachedAppVersion,
+          'platform': Platform.isIOS ? 'ios' : 'android',
         },
       );
       if (response.statusCode == 200 || response.statusCode == 201) {
@@ -400,8 +421,11 @@ class NotificationService extends ChangeNotifier {
 
   // ── Socket Notification Integration ──────────────────────────────────────
 
-  void updateAuthAndSocket(AuthService auth, SocketService socket) {
+  void updateAuthAndSocket(AuthService auth, SocketService socket, [ContextService? contextService]) {
     _socketService = socket;
+    if (contextService != null) {
+      _contextService = contextService;
+    }
     
     if (!auth.isAuthenticated) {
       // Clear cached values on logout so next login triggers registration

@@ -3,6 +3,7 @@ import 'dart:math';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 
+import '../constants/api_constants.dart';
 import '../models/context_models.dart';
 import '../widgets/update_gate.dart';
 import 'auth_service.dart';
@@ -116,6 +117,10 @@ class ContextService extends ChangeNotifier implements ContextTransportHooks {
     final userChanged = userId != _activeUserId;
     final orgChanged = orgId != _activeOrgId;
 
+    if (!userChanged && !orgChanged && _isReady && (userId == null || (_user != null && _userVersion > 0))) {
+      return;
+    }
+
     _activeUserId = userId;
     _activeOrgId = orgId;
 
@@ -139,7 +144,7 @@ class ContextService extends ChangeNotifier implements ContextTransportHooks {
       }
     }
 
-    notifyListeners();
+    scheduleMicrotask(notifyListeners);
 
     if (userId != null && userId > 0) {
       await fetchBaseline();
@@ -148,6 +153,9 @@ class ContextService extends ChangeNotifier implements ContextTransportHooks {
 
   /// Clears in-memory and persistent state for the active user on logout (R3).
   Future<void> onLogout() async {
+    if (_activeUserId == null && _activeOrgId == null && _user == null && _org == null) {
+      return;
+    }
     final uid = _activeUserId;
     _activeUserId = null;
     _activeOrgId = null;
@@ -159,15 +167,18 @@ class ContextService extends ChangeNotifier implements ContextTransportHooks {
     if (uid != null && uid > 0) {
       await _storage.clearUser(uid);
     }
-    notifyListeners();
+    scheduleMicrotask(notifyListeners);
   }
 
   // --- ContextTransportHooks Implementation (R10) ---
 
   @override
   Map<String, String> outgoingHeaders() {
+    if (_epoch <= 0 && _systemVersion <= 0 && _userVersion <= 0) {
+      return const {};
+    }
     final vector = ContextVector(
-      epoch: _epoch,
+      epoch: _epoch > 0 ? _epoch : 1,
       system: _systemVersion,
       org: _orgVersion,
       user: _userVersion,
@@ -175,6 +186,42 @@ class ContextService extends ChangeNotifier implements ContextTransportHooks {
     return {
       'X-Context-Known': vector.toHeaderValue(),
     };
+  }
+
+  /// Processes incoming silent push bump notifications (CONTEXT_BUMP).
+  void noteRemoteBump(String? scope, int? version) {
+    if (scope == null || version == null) return;
+    if (scope == 'e' && version != _epoch) {
+      fetchBaseline();
+      return;
+    }
+    final vector = ContextVector(
+      epoch: scope == 'e' ? version : _epoch,
+      system: scope == 's' ? version : _systemVersion,
+      org: scope == 'o' ? version : _orgVersion,
+      user: scope == 'u' ? version : _userVersion,
+    );
+    noteRemoteVersions(vector);
+  }
+
+  /// Bounded fail-open pre-sync used before attendance actions.
+  /// Never throws or blocks attendance even if Context endpoints/Redis fail or time out.
+  Future<void> ensureSyncedBeforeAttendance({
+    bool force = false,
+    Duration timeout = const Duration(milliseconds: 1200),
+  }) async {
+    try {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      if (_user == null || _userVersion == 0) {
+        await fetchBaseline().timeout(timeout);
+        return;
+      }
+      if (force || (now - _lastSyncStartedAtMs > 5000)) {
+        await triggerSync().timeout(timeout);
+      }
+    } catch (e) {
+      debugPrint('[ContextService] Pre-attendance sync failed open: $e');
+    }
   }
 
   @override
@@ -246,57 +293,103 @@ class ContextService extends ChangeNotifier implements ContextTransportHooks {
     }
   }
 
-  /// Monotonically applies a context delta received via HTTP or WebSocket.
-  void applyDelta(Map<String, dynamic> delta) {
-    bool changed = false;
+  static int? _asInt(dynamic val) {
+    if (val is int) return val;
+    if (val is num) return val.toInt();
+    if (val is String) return int.tryParse(val);
+    return null;
+  }
 
-    // Check epoch
-    final deltaEpoch = delta['e'] as int?;
-    if (deltaEpoch != null && deltaEpoch != _epoch && _epoch > 0) {
-      fetchBaseline();
-      return;
-    }
+  static Map<String, dynamic>? _asMap(dynamic val) {
+    if (val is Map<String, dynamic>) return val;
+    if (val is Map) return Map<String, dynamic>.from(val);
+    return null;
+  }
 
-    // System slice
-    final sVer = delta['s'] as int?;
-    final sData = delta['system'] as Map<String, dynamic>?;
-    if (sVer != null && sVer > _systemVersion && sData != null) {
-      _systemVersion = sVer;
-      _system = SystemContext.fromJson(sData);
+  bool _applySliceByScope(String scope, int? ver, Map<String, dynamic>? sliceData) {
+    if (ver == null || sliceData == null) return false;
+    if (scope == 's' && ver > _systemVersion) {
+      _systemVersion = ver;
+      _system = SystemContext.fromJson(sliceData);
       _storage.saveGlobal(
-        epoch: _epoch,
+        epoch: _epoch > 0 ? _epoch : 1,
         systemVersion: _systemVersion,
         system: _system!,
       );
-      changed = true;
       _evaluateAndApplyUpdatePolicy();
+      return true;
     }
-
-    // Org slice
-    final oVer = delta['o'] as int?;
-    final oData = delta['org'] as Map<String, dynamic>?;
-    if (oVer != null && oVer > _orgVersion && oData != null && _activeOrgId != null) {
-      _orgVersion = oVer;
-      _org = OrgContext.fromJson(oData);
+    if (scope == 'o' && ver > _orgVersion && _activeOrgId != null) {
+      _orgVersion = ver;
+      _org = OrgContext.fromJson(sliceData);
       _storage.saveOrg(
         orgId: _activeOrgId!,
         orgVersion: _orgVersion,
         org: _org!,
       );
-      changed = true;
+      return true;
     }
-
-    // User slice
-    final uVer = delta['u'] as int?;
-    final uData = delta['user'] as Map<String, dynamic>?;
-    if (uVer != null && uVer > _userVersion && uData != null && _activeUserId != null) {
-      _userVersion = uVer;
-      _user = UserContext.fromJson(uData);
+    if (scope == 'u' && ver > _userVersion && _activeUserId != null) {
+      _userVersion = ver;
+      _user = UserContext.fromJson(sliceData);
       _storage.saveUser(
         userId: _activeUserId!,
         userVersion: _userVersion,
         user: _user!,
       );
+      return true;
+    }
+    return false;
+  }
+
+  /// Monotonically applies a context delta received via HTTP (/sync, _contextDelta)
+  /// or WebSocket ('context:inline' { scope, entityId, version, slice }).
+  void applyDelta(Map<String, dynamic> delta) {
+    // 1. Socket.IO 'context:inline' payload shape: { scope, entityId, version, slice }
+    final inlineScope = delta['scope']?.toString();
+    if (inlineScope != null && delta.containsKey('version')) {
+      final ver = _asInt(delta['version']);
+      if (inlineScope == 'e') {
+        if (ver != null && ver != _epoch) {
+          fetchBaseline();
+        }
+        return;
+      }
+      final changed = _applySliceByScope(inlineScope, ver, _asMap(delta['slice']));
+      if (changed) {
+        _isReady = true;
+        notifyListeners();
+      }
+      return;
+    }
+
+    // 2. HTTP /sync & _contextDelta shape: { status?, epoch?, versions: {e,s,o,u}, slices: {s?,o?,u?} }
+    final versionsMap = _asMap(delta['versions']) ?? const <String, dynamic>{};
+    final slicesMap = _asMap(delta['slices']) ?? const <String, dynamic>{};
+
+    final deltaEpoch = _asInt(delta['epoch'] ?? versionsMap['e'] ?? delta['e']);
+    final isResyncRequired = delta['status'] == 'resync_required';
+
+    if ((deltaEpoch != null && deltaEpoch != _epoch && _epoch > 0) || isResyncRequired) {
+      if (slicesMap.isNotEmpty && versionsMap.isNotEmpty) {
+        _applyFullPayload(delta);
+      } else {
+        fetchBaseline();
+      }
+      return;
+    }
+
+    bool changed = false;
+    if (deltaEpoch != null && _epoch == 0) {
+      _epoch = deltaEpoch;
+    }
+    if (_applySliceByScope('s', _asInt(versionsMap['s'] ?? delta['s']), _asMap(slicesMap['s'] ?? delta['system']))) {
+      changed = true;
+    }
+    if (_applySliceByScope('o', _asInt(versionsMap['o'] ?? delta['o']), _asMap(slicesMap['o'] ?? delta['org']))) {
+      changed = true;
+    }
+    if (_applySliceByScope('u', _asInt(versionsMap['u'] ?? delta['u']), _asMap(slicesMap['u'] ?? delta['user']))) {
       changed = true;
     }
 
@@ -304,6 +397,43 @@ class ContextService extends ChangeNotifier implements ContextTransportHooks {
       _isReady = true;
       notifyListeners();
     }
+  }
+
+  Future<void> _applyFullPayload(Map<String, dynamic> data) async {
+    final versionsMap = _asMap(data['versions']) ?? const <String, dynamic>{};
+    final slicesMap = _asMap(data['slices']) ?? const <String, dynamic>{};
+
+    final e = _asInt(data['epoch'] ?? versionsMap['e'] ?? data['e']) ?? 1;
+    final sVer = _asInt(versionsMap['s'] ?? data['s']) ?? 1;
+    final oVer = _asInt(versionsMap['o'] ?? data['o']) ?? 1;
+    final uVer = _asInt(versionsMap['u'] ?? data['u']) ?? 1;
+
+    _epoch = e;
+
+    final sMap = _asMap(slicesMap['s'] ?? data['system']);
+    if (sMap != null) {
+      _systemVersion = sVer;
+      _system = SystemContext.fromJson(sMap);
+      await _storage.saveGlobal(epoch: _epoch, systemVersion: _systemVersion, system: _system!);
+      _evaluateAndApplyUpdatePolicy();
+    }
+
+    final oMap = _asMap(slicesMap['o'] ?? data['org']);
+    if (oMap != null && _activeOrgId != null) {
+      _orgVersion = oVer;
+      _org = OrgContext.fromJson(oMap);
+      await _storage.saveOrg(orgId: _activeOrgId!, orgVersion: _orgVersion, org: _org!);
+    }
+
+    final uMap = _asMap(slicesMap['u'] ?? data['user']);
+    if (uMap != null && _activeUserId != null) {
+      _userVersion = uVer;
+      _user = UserContext.fromJson(uMap);
+      await _storage.saveUser(userId: _activeUserId!, userVersion: _userVersion, user: _user!);
+    }
+
+    _isReady = true;
+    notifyListeners();
   }
 
   // --- Single-Flight Drain Loop (R10, R14) ---
@@ -335,17 +465,23 @@ class ContextService extends ChangeNotifier implements ContextTransportHooks {
 
     while (attempts < maxAttempts) {
       try {
-        final known = outgoingHeaders()['X-Context-Known']!;
+        final known = outgoingHeaders()['X-Context-Known'];
         final response = await dio.get(
-          '/api/context/sync',
-          queryParameters: {'known': known},
+          ApiConstants.contextSync,
+          queryParameters: known != null ? {'known': known} : null,
           options: Options(
             extra: {'ctx': 'sync'}, // Tagged to prevent interceptor recursion (R10)
+            validateStatus: (status) => status == 200 || status == 304,
           ),
         );
 
-        if (response.statusCode == 200 && response.data is Map<String, dynamic>) {
-          final data = response.data['data'] as Map<String, dynamic>? ?? response.data as Map<String, dynamic>;
+        if (response.statusCode == 304) {
+          return; // Up to date
+        }
+
+        if (response.statusCode == 200 && response.data is Map) {
+          final raw = Map<String, dynamic>.from(response.data as Map);
+          final data = _asMap(raw['data']) ?? raw;
           applyDelta(data);
         }
         return; // Success!
@@ -402,40 +538,14 @@ class ContextService extends ChangeNotifier implements ContextTransportHooks {
     final dio = _dioProvider();
     try {
       final response = await dio.get(
-        '/api/context/me',
+        ApiConstants.contextMe,
         options: Options(extra: {'ctx': 'sync'}),
       );
 
-      if (response.statusCode == 200 && response.data is Map<String, dynamic>) {
-        final data = response.data['data'] as Map<String, dynamic>? ?? response.data as Map<String, dynamic>;
-        
-        final e = data['e'] as int? ?? 1;
-        final sVer = data['s'] as int? ?? 0;
-        final oVer = data['o'] as int? ?? 0;
-        final uVer = data['u'] as int? ?? 0;
-
-        _epoch = e;
-        if (data['system'] != null) {
-          _systemVersion = sVer;
-          _system = SystemContext.fromJson(data['system'] as Map<String, dynamic>);
-          await _storage.saveGlobal(epoch: _epoch, systemVersion: _systemVersion, system: _system!);
-          _evaluateAndApplyUpdatePolicy();
-        }
-
-        if (data['org'] != null && _activeOrgId != null) {
-          _orgVersion = oVer;
-          _org = OrgContext.fromJson(data['org'] as Map<String, dynamic>);
-          await _storage.saveOrg(orgId: _activeOrgId!, orgVersion: _orgVersion, org: _org!);
-        }
-
-        if (data['user'] != null && _activeUserId != null) {
-          _userVersion = uVer;
-          _user = UserContext.fromJson(data['user'] as Map<String, dynamic>);
-          await _storage.saveUser(userId: _activeUserId!, userVersion: _userVersion, user: _user!);
-        }
-
-        _isReady = true;
-        notifyListeners();
+      if (response.statusCode == 200 && response.data is Map) {
+        final raw = Map<String, dynamic>.from(response.data as Map);
+        final data = _asMap(raw['data']) ?? raw;
+        await _applyFullPayload(data);
       }
     } on DioException catch (e) {
       if (e.response?.statusCode == 426) {
@@ -456,7 +566,7 @@ class ContextService extends ChangeNotifier implements ContextTransportHooks {
     final dio = _dioProvider();
     try {
       final response = await dio.get(
-        '/api/context/system',
+        ApiConstants.contextSystem,
         options: Options(
           extra: {'ctx': 'sync'},
           receiveTimeout: timeout,
@@ -464,12 +574,11 @@ class ContextService extends ChangeNotifier implements ContextTransportHooks {
         ),
       );
 
-      if (response.statusCode == 200 && response.data is Map<String, dynamic>) {
-        final data = response.data['data'] as Map<String, dynamic>? ?? response.data as Map<String, dynamic>;
-        final sVer = data['version'] as int? ?? data['s'] as int? ?? 0;
-        final slice = data['system'] as Map<String, dynamic>? ??
-            data['slice'] as Map<String, dynamic>? ??
-            data;
+      if (response.statusCode == 200 && response.data is Map) {
+        final raw = Map<String, dynamic>.from(response.data as Map);
+        final data = _asMap(raw['data']) ?? raw;
+        final sVer = _asInt(data['version'] ?? data['s']) ?? 0;
+        final slice = _asMap(data['system'] ?? data['slice']) ?? data;
 
         if (sVer >= _systemVersion) {
           _systemVersion = sVer;

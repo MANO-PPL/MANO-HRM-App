@@ -155,10 +155,16 @@ void main() async {
           create: (context) => NotificationService(
             context.read<AuthService>(),
             context.read<SocketService>(),
+            context.read<ContextService>(),
           ),
           update: (context, auth, socket, previous) {
-            final service = previous ?? NotificationService(auth, socket);
-            service.updateAuthAndSocket(auth, socket);
+            final service = previous ??
+                NotificationService(
+                  auth,
+                  socket,
+                  context.read<ContextService>(),
+                );
+            service.updateAuthAndSocket(auth, socket, context.read<ContextService>());
             return service;
           },
         ),

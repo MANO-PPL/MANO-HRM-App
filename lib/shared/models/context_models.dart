@@ -194,9 +194,14 @@ class EffectiveShift {
   final String startTime;
   final String endTime;
   final int graceMinutes;
+  final int earlyBufferMinutes;
+  final int lateCheckoutBufferMinutes;
+  final int correctionDeadline;
   final bool crossesMidnight;
   final Map<String, dynamic> entryRequirements;
   final Map<String, dynamic> exitRequirements;
+  final Map<String, dynamic> checkpointRequirements;
+  final Map<String, dynamic> overtime;
 
   const EffectiveShift({
     required this.shiftId,
@@ -207,9 +212,14 @@ class EffectiveShift {
     required this.startTime,
     required this.endTime,
     this.graceMinutes = 0,
+    this.earlyBufferMinutes = 60,
+    this.lateCheckoutBufferMinutes = 30,
+    this.correctionDeadline = 30,
     this.crossesMidnight = false,
     this.entryRequirements = const {'selfie': true, 'geofence': true},
     this.exitRequirements = const {'selfie': true, 'geofence': true},
+    this.checkpointRequirements = const {'enabled': true, 'selfie': false},
+    this.overtime = const {'enabled': false},
   });
 
   /// Checks whether this pre-resolved shift has expired past its validity bound.
@@ -229,19 +239,30 @@ class EffectiveShift {
     }
 
     return EffectiveShift(
-      shiftId: json['shiftId'] as int? ?? 0,
+      shiftId: (json['shiftId'] as num?)?.toInt() ?? 0,
       name: json['name'] as String? ?? '',
       date: json['date'] as String? ?? '',
       validFrom: parseUtc(json['validFrom']),
       validUntil: parseUtc(json['validUntil']),
       startTime: json['startTime'] as String? ?? '09:00',
       endTime: json['endTime'] as String? ?? '18:00',
-      graceMinutes: json['graceMinutes'] as int? ?? 0,
+      graceMinutes: (json['graceMinutes'] as num?)?.toInt() ?? 0,
+      earlyBufferMinutes: (json['earlyBufferMinutes'] as num?)?.toInt() ?? 60,
+      lateCheckoutBufferMinutes: (json['lateCheckoutBufferMinutes'] as num?)?.toInt() ?? 30,
+      correctionDeadline: (json['correctionDeadline'] as num?)?.toInt() ?? 30,
       crossesMidnight: json['crossesMidnight'] as bool? ?? false,
-      entryRequirements: (json['entryRequirements'] as Map<String, dynamic>?) ??
-          const {'selfie': true, 'geofence': true},
-      exitRequirements: (json['exitRequirements'] as Map<String, dynamic>?) ??
-          const {'selfie': true, 'geofence': true},
+      entryRequirements: json['entryRequirements'] is Map
+          ? Map<String, dynamic>.from(json['entryRequirements'] as Map)
+          : const {'selfie': true, 'geofence': true},
+      exitRequirements: json['exitRequirements'] is Map
+          ? Map<String, dynamic>.from(json['exitRequirements'] as Map)
+          : const {'selfie': true, 'geofence': true},
+      checkpointRequirements: json['checkpointRequirements'] is Map
+          ? Map<String, dynamic>.from(json['checkpointRequirements'] as Map)
+          : const {'enabled': true, 'selfie': false},
+      overtime: json['overtime'] is Map
+          ? Map<String, dynamic>.from(json['overtime'] as Map)
+          : const {'enabled': false},
     );
   }
 
@@ -254,9 +275,14 @@ class EffectiveShift {
         'startTime': startTime,
         'endTime': endTime,
         'graceMinutes': graceMinutes,
+        'earlyBufferMinutes': earlyBufferMinutes,
+        'lateCheckoutBufferMinutes': lateCheckoutBufferMinutes,
+        'correctionDeadline': correctionDeadline,
         'crossesMidnight': crossesMidnight,
         'entryRequirements': entryRequirements,
         'exitRequirements': exitRequirements,
+        'checkpointRequirements': checkpointRequirements,
+        'overtime': overtime,
       };
 }
 

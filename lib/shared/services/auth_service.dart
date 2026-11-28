@@ -279,6 +279,16 @@ class AuthService extends ChangeNotifier {
           return handler.next(response);
         },
         onError: (DioException e, handler) async {
+          // Process incoming version headers & inline _contextDelta even on 400 compliance errors
+          if (e.response != null &&
+              e.response?.statusCode != 426 &&
+              e.requestOptions.extra['ctx'] != 'sync' &&
+              _contextHooks != null) {
+            try {
+              _contextHooks!.onResponse(e.response!.headers.map, e.response!.data);
+            } catch (_) {}
+          }
+
           // Handle 426 Upgrade Required (R10: registered before 401 refresh logic so 426 never enters refresh loops)
           if (e.response?.statusCode == 426) {
             final body = e.response?.data is Map<String, dynamic> ? e.response?.data as Map<String, dynamic> : {};

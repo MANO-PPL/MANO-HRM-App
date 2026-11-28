@@ -123,22 +123,27 @@ class SocketService extends ChangeNotifier {
     _socket!.on('context:invalidated', (data) {
       if (data is Map && _contextService != null) {
         final scope = data['scope']?.toString();
+        final rawVer = data['version'];
+        final version = rawVer is int ? rawVer : (rawVer is num ? rawVer.toInt() : int.tryParse(rawVer?.toString() ?? ''));
+        if (scope == 'sh' || scope == 'loc') {
+          return; // Admin resource OCC invalidations handled separately
+        }
         // R14: Jitter broadcast scopes (0-5s) so not all clients hit /sync concurrently
         if (scope == 's' || scope == 'o') {
           final jitterMs = Random().nextInt(5000);
           Future.delayed(Duration(milliseconds: jitterMs), () {
-            _contextService?.triggerSync();
+            _contextService?.noteRemoteBump(scope, version);
           });
         } else {
-          _contextService?.triggerSync();
+          _contextService?.noteRemoteBump(scope, version);
         }
       }
     });
 
     // Real-time Context Inline Slices (R14)
     _socket!.on('context:inline', (data) {
-      if (data is Map<String, dynamic> && _contextService != null) {
-        _contextService!.applyDelta(data);
+      if (data is Map && _contextService != null) {
+        _contextService!.applyDelta(Map<String, dynamic>.from(data));
       }
     });
   }
