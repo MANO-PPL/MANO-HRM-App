@@ -6,6 +6,7 @@ class WorkLocation {
   final double longitude;
   final int radius; // in meters
   final bool isActive;
+  final int version;
 
   WorkLocation({
     required this.id,
@@ -15,7 +16,25 @@ class WorkLocation {
     required this.longitude,
     required this.radius,
     required this.isActive,
+    this.version = 1,
   });
+
+  WorkLocation copyWith({
+    int? radius,
+    bool? isActive,
+    int? version,
+  }) {
+    return WorkLocation(
+      id: id,
+      name: name,
+      address: address,
+      latitude: latitude,
+      longitude: longitude,
+      radius: radius ?? this.radius,
+      isActive: isActive ?? this.isActive,
+      version: version ?? this.version,
+    );
+  }
 
   factory WorkLocation.fromJson(Map<String, dynamic> json) {
     return WorkLocation(
@@ -26,6 +45,7 @@ class WorkLocation {
       longitude: double.parse(json['longitude'].toString()),
       radius: json['radius'] ?? 100,
       isActive: json['is_active'] == 1,
+      version: (json['version'] as num?)?.toInt() ?? 1,
     );
   }
 
@@ -36,7 +56,8 @@ class WorkLocation {
       'latitude': latitude,
       'longitude': longitude,
       'radius': radius,
-      'is_active': isActive ? 1 : 0
+      'is_active': isActive ? 1 : 0,
+      'version': version,
     };
   }
 }

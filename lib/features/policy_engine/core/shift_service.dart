@@ -1,6 +1,7 @@
 import 'package:dio/dio.dart';
 import 'package:flutter_application/features/policy_engine/core/shift_model.dart';
 import 'package:flutter_application/shared/constants/api_constants.dart';
+import 'package:flutter_application/shared/network/occ_conflict_exception.dart';
 
 class ShiftService {
   final Dio _dio;
@@ -45,7 +46,7 @@ class ShiftService {
   }
 
   // 3. Update Shift
-  Future<void> updateShift(int id, Shift shift) async {
+  Future<int?> updateShift(int id, Shift shift) async {
     try {
       // API Spec for Update requires nested timing
       // Merge existing policy rules with timing
@@ -68,15 +69,28 @@ class ShiftService {
         'grace_period_mins': shift.gracePeriodMins, 
         'is_overtime_enabled': shift.isOvertimeEnabled,
         'overtime_threshold_hours': shift.overtimeThresholdHours,
+        'expectedVersion': shift.version,
         'policy_rules': rules,
       };
-      await _dio.put('${ApiConstants.policyShifts}/$id', data: payload);
-    } catch (e) {
+      final response = await _dio.put('${ApiConstants.policyShifts}/$id', data: payload);
+      if (response.data is Map && response.data['version'] is num) {
+        return (response.data['version'] as num).toInt();
+      }
+      return null;
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 409) {
+        throw OccConflictException.fromDioResponse(
+          e.response?.data,
+          fallbackExpected: shift.version,
+        );
+      }
       String msg = e.toString();
-      if (e is DioException && e.response?.data != null && e.response!.data is Map) {
+      if (e.response?.data != null && e.response!.data is Map) {
          msg = e.response!.data['message'] ?? msg;
       }
       throw Exception(msg);
+    } catch (e) {
+      throw Exception(e.toString());
     }
   }
 

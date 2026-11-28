@@ -3,6 +3,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:flutter_application/shared/constants/api_constants.dart';
+import 'package:flutter_application/shared/network/occ_conflict_exception.dart';
 import 'package:flutter_application/features/geo_fencing/core/location_model.dart';
 
 class LocationService {
@@ -57,9 +58,21 @@ class LocationService {
   }
 
   // 3. Update Location
-  Future<void> updateLocation(int id, Map<String, dynamic> updates) async {
+  Future<int?> updateLocation(int id, Map<String, dynamic> updates) async {
     try {
-      await _dio.put('${ApiConstants.locations}/$id', data: updates);
+      final response = await _dio.put('${ApiConstants.locations}/$id', data: updates);
+      if (response.data is Map && response.data['version'] is num) {
+        return (response.data['version'] as num).toInt();
+      }
+      return null;
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 409) {
+        throw OccConflictException.fromDioResponse(
+          e.response?.data,
+          fallbackExpected: (updates['expectedVersion'] as num?)?.toInt() ?? 1,
+        );
+      }
+      throw Exception('Failed to update location: ${e.response?.data?['message'] ?? e.message}');
     } catch (e) {
       throw Exception('Failed to update location: $e');
     }

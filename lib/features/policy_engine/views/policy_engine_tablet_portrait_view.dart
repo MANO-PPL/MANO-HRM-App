@@ -14,6 +14,8 @@ import 'package:flutter_application/features/employees/core/employee_model.dart'
 import 'package:flutter_application/features/employees/core/employee_service.dart';
 import 'package:flutter_application/shared/constants/api_constants.dart';
 import 'package:flutter_application/shared/widgets/pfp_viewer_dialog.dart';
+import 'package:flutter_application/shared/network/occ_conflict_exception.dart';
+import 'package:flutter_application/shared/widgets/occ_conflict_dialog.dart';
 
 class PolicyEngineView extends StatefulWidget {
   const PolicyEngineView({super.key});
@@ -104,41 +106,102 @@ class _PolicyEngineViewState extends State<PolicyEngineView> {
     }
   }
 
+  Future<void> _submitShiftChange({
+    Shift? existingShift,
+    required Shift shift,
+  }) async {
+    setState(() => _isLoadingShifts = true);
+    try {
+      if (existingShift == null) {
+        await _shiftService.createShift(shift);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text("Shift created successfully")),
+          );
+        }
+      } else {
+        await _shiftService.updateShift(existingShift.id!, shift);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text("Shift updated successfully")),
+          );
+        }
+      }
+      await _fetchShifts();
+    } on OccConflictException catch (conflict) {
+      if (mounted) setState(() => _isLoadingShifts = false);
+      if (!mounted || existingShift == null) return;
+
+      final action = await showOccConflictDialog(
+        context: context,
+        conflict: conflict,
+        resourceName: existingShift.name,
+        allowReviewEdits: true,
+        keepEditsLabel: 'Apply My Edits on Latest',
+      );
+      if (!mounted) return;
+
+      if (action == OccConflictAction.reloadLatest) {
+        await _fetchShifts();
+        Shift? fresh;
+        for (final s in _shifts) {
+          if (s.id == existingShift.id) {
+            fresh = s;
+            break;
+          }
+        }
+        if (mounted && fresh != null) {
+          _showAddShiftDialog(existingShift: fresh);
+        }
+      } else if (action == OccConflictAction.reviewEdits) {
+        _showAddShiftDialog(
+          existingShift: shift.copyWith(version: conflict.currentVersion),
+        );
+      } else if (action == OccConflictAction.keepEditsAndRetry) {
+        setState(() => _isLoadingShifts = true);
+        try {
+          final latest = await _shiftService.getShifts();
+          Shift? fresh;
+          for (final s in latest) {
+            if (s.id == existingShift.id) {
+              fresh = s;
+              break;
+            }
+          }
+          final targetVersion = fresh?.version ?? conflict.currentVersion;
+          await _submitShiftChange(
+            existingShift: (fresh ?? existingShift).copyWith(version: targetVersion),
+            shift: shift.copyWith(version: targetVersion),
+          );
+        } catch (e) {
+          if (mounted) {
+            setState(() => _isLoadingShifts = false);
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text("Error saving shift: $e")),
+            );
+          }
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _isLoadingShifts = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text("Error saving shift: $e")),
+        );
+      }
+    }
+  }
+
   void _showAddShiftDialog({Shift? existingShift}) {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (context) => AddShiftDialog(
+      builder: (modalContext) => AddShiftDialog(
         existingShift: existingShift,
         onSubmit: (shift) async {
-          Navigator.pop(context);
-          setState(() => _isLoadingShifts = true);
-          try {
-            if (existingShift == null) {
-              await _shiftService.createShift(shift);
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text("Shift created successfully")),
-                );
-              }
-            } else {
-              await _shiftService.updateShift(existingShift.id!, shift);
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text("Shift updated successfully")),
-                );
-              }
-            }
-            _fetchShifts();
-          } catch (e) {
-            if (context.mounted) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text("Error saving shift: $e")),
-              );
-            }
-            setState(() => _isLoadingShifts = false);
-          }
+          Navigator.pop(modalContext);
+          await _submitShiftChange(existingShift: existingShift, shift: shift);
         },
       ),
     );

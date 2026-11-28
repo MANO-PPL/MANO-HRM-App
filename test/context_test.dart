@@ -3,9 +3,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_application/shared/constants/api_constants.dart';
 import 'package:flutter_application/shared/models/context_models.dart';
+import 'package:flutter_application/shared/network/occ_conflict_exception.dart';
 import 'package:flutter_application/shared/services/context_service.dart';
 import 'package:flutter_application/shared/services/context_storage.dart';
 import 'package:flutter_application/shared/services/update_policy.dart';
+import 'package:flutter_application/features/policy_engine/core/shift_model.dart';
+import 'package:flutter_application/features/geo_fencing/core/location_model.dart';
 
 void main() {
   group('ContextVector Tests', () {
@@ -269,6 +272,47 @@ void main() {
       // Ensure pre-attendance sync never throws even if network/context fails
       shouldFailNetwork = true;
       await service.ensureSyncedBeforeAttendance(force: true);
+    });
+  });
+
+  group('Admin OCC Model & Exception Tests', () {
+    test('Shift and WorkLocation preserve version across fromJson and copyWith', () {
+      final shift = Shift.fromJson({
+        'shift_id': 3,
+        'shift_name': 'General',
+        'start_time': '09:00',
+        'end_time': '18:00',
+        'grace_period_mins': 10,
+        'version': 7,
+      });
+      expect(shift.version, 7);
+      expect(shift.copyWith(version: 8).version, 8);
+
+      final loc = WorkLocation.fromJson({
+        'location_id': 9,
+        'location_name': 'HQ',
+        'address': 'Bengaluru',
+        'latitude': 12.9716,
+        'longitude': 77.5946,
+        'radius': 120,
+        'is_active': 1,
+        'version': 4,
+      });
+      expect(loc.version, 4);
+      expect(loc.copyWith(version: 5).version, 5);
+
+      final conflict = OccConflictException.fromDioResponse(
+        {
+          'errorCode': 'CONCURRENT_MODIFICATION',
+          'message': 'Concurrent edit detected',
+          'expectedVersion': 4,
+          'currentVersion': 6,
+        },
+        fallbackExpected: 4,
+      );
+      expect(conflict.expectedVersion, 4);
+      expect(conflict.currentVersion, 6);
+      expect(conflict.errorCode, 'CONCURRENT_MODIFICATION');
     });
   });
 }

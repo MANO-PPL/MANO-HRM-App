@@ -168,6 +168,7 @@ class _AddShiftDialogState extends State<AddShiftDialog> {
       gracePeriodMins: int.tryParse(_graceCtrl.text) ?? 0,
       isOvertimeEnabled: _isOvertimeEnabled,
       overtimeThresholdHours: double.tryParse(_otThresholdCtrl.text) ?? 8.0,
+      version: widget.existingShift?.version ?? 1,
       policyRules: rules,
     );
     widget.onSubmit(s);

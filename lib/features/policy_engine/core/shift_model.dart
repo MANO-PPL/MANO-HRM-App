@@ -39,6 +39,7 @@ class Shift {
   final int gracePeriodMins;
   final bool isOvertimeEnabled;
   final double overtimeThresholdHours;
+  final int version;
 
   final Map<String, dynamic> policyRules;
 
@@ -114,8 +115,33 @@ class Shift {
     required this.gracePeriodMins, 
     required this.isOvertimeEnabled,
     required this.overtimeThresholdHours,
+    this.version = 1,
     this.policyRules = const {},
   });
+
+  Shift copyWith({
+    int? id,
+    String? name,
+    String? startTime,
+    String? endTime,
+    int? gracePeriodMins,
+    bool? isOvertimeEnabled,
+    double? overtimeThresholdHours,
+    int? version,
+    Map<String, dynamic>? policyRules,
+  }) {
+    return Shift(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      startTime: startTime ?? this.startTime,
+      endTime: endTime ?? this.endTime,
+      gracePeriodMins: gracePeriodMins ?? this.gracePeriodMins,
+      isOvertimeEnabled: isOvertimeEnabled ?? this.isOvertimeEnabled,
+      overtimeThresholdHours: overtimeThresholdHours ?? this.overtimeThresholdHours,
+      version: version ?? this.version,
+      policyRules: policyRules ?? this.policyRules,
+    );
+  }
 
   factory Shift.fromJson(Map<String, dynamic> json) {
     Map<String, dynamic> data = json;
@@ -150,6 +176,7 @@ class Shift {
           : int.tryParse(data['grace_period_mins']?.toString() ?? rulesMap['grace_period']?['minutes']?.toString() ?? '0') ?? 0,
       isOvertimeEnabled: _asBool(data['is_overtime_enabled'] ?? rulesMap['overtime']?['enabled']),
       overtimeThresholdHours: double.tryParse(data['overtime_threshold_hours']?.toString() ?? rulesMap['overtime']?['threshold']?.toString() ?? '0') ?? 8.0,
+      version: (data['version'] as num?)?.toInt() ?? 1,
       policyRules: rulesMap,
     );
   }
@@ -162,6 +189,7 @@ class Shift {
       'grace_period_mins': gracePeriodMins,
       'is_overtime_enabled': isOvertimeEnabled,
       'overtime_threshold_hours': overtimeThresholdHours,
+      'version': version,
       'policy_rules': policyRules,
     };
   }

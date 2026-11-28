@@ -9,6 +9,8 @@ import 'package:flutter_application/shared/constants/api_constants.dart';
 import 'package:flutter_application/features/geo_fencing/core/location_model.dart';
 import 'package:flutter_application/features/geo_fencing/core/location_service.dart';
 import 'package:flutter_application/shared/widgets/loading_screen.dart';
+import 'package:flutter_application/shared/network/occ_conflict_exception.dart';
+import 'package:flutter_application/shared/widgets/occ_conflict_dialog.dart';
 
 String? _resolveAvatarUrl(dynamic profileImage) {
   if (profileImage == null || profileImage.toString().isEmpty) return null;
@@ -124,26 +126,69 @@ class _GeofencingScreenState extends State<GeofencingScreen> {
     });
   }
 
-  void _updateRadius(double newRadius) {
-     if (_selectedLocation == null) return;
-     
-     // Optimistic UI Update not easily possible for immutable object without deep copy/copyWith
-     // We will just call API and refresh.
-     // To make slider smooth, we might need local state for slider value if we wanted "live" sliding.
-     // But `onChangeEnd` is safe.
-
-     widget.locationService.updateLocation(_selectedLocation!.id, {"radius": newRadius.toInt()}).then((_) {
-         _fetchLocations(); 
-     });
+  Future<void> _updateRadius(double newRadius, {int? overrideVersion}) async {
+    if (_selectedLocation == null) return;
+    final loc = _selectedLocation!;
+    try {
+      await widget.locationService.updateLocation(loc.id, {
+        "radius": newRadius.toInt(),
+        "expectedVersion": overrideVersion ?? loc.version,
+      });
+      await _fetchLocations();
+    } on OccConflictException catch (conflict) {
+      if (!mounted) return;
+      final action = await showOccConflictDialog(
+        context: context,
+        conflict: conflict,
+        resourceName: loc.name,
+        keepEditsLabel: 'Apply Radius on Latest',
+      );
+      if (!mounted) return;
+      if (action == OccConflictAction.reloadLatest) {
+        await _fetchLocations();
+      } else if (action == OccConflictAction.keepEditsAndRetry) {
+        await _fetchLocations();
+        if (mounted) {
+          final latestVer = _selectedLocation?.version ?? conflict.currentVersion;
+          await _updateRadius(newRadius, overrideVersion: latestVer);
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("Update failed: $e")));
+      }
+    }
   }
 
-  Future<void> _toggleActiveStatus() async {
+  Future<void> _toggleActiveStatus({bool? targetStatus, int? overrideVersion}) async {
     if (_selectedLocation == null) return;
-    final newStatus = !_selectedLocation!.isActive;
-    
+    final loc = _selectedLocation!;
+    final newStatus = targetStatus ?? !loc.isActive;
+
     try {
-      await widget.locationService.updateLocation(_selectedLocation!.id, {"is_active": newStatus ? 1 : 0});
-      _fetchLocations();
+      await widget.locationService.updateLocation(loc.id, {
+        "is_active": newStatus ? 1 : 0,
+        "expectedVersion": overrideVersion ?? loc.version,
+      });
+      await _fetchLocations();
+    } on OccConflictException catch (conflict) {
+      if (!mounted) return;
+      final action = await showOccConflictDialog(
+        context: context,
+        conflict: conflict,
+        resourceName: loc.name,
+        keepEditsLabel: 'Apply Status on Latest',
+      );
+      if (!mounted) return;
+      if (action == OccConflictAction.reloadLatest) {
+        await _fetchLocations();
+      } else if (action == OccConflictAction.keepEditsAndRetry) {
+        await _fetchLocations();
+        if (mounted) {
+          final latestVer = _selectedLocation?.version ?? conflict.currentVersion;
+          await _toggleActiveStatus(targetStatus: newStatus, overrideVersion: latestVer);
+        }
+      }
     } catch (e) {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("Update failed: $e")));
     }
