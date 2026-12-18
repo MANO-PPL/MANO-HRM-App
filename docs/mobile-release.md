@@ -51,3 +51,5 @@ existing store build. Marketing version adds the run number to the pubspec patch
 Skipped numbers are expected. Re-running a job reuses its version. After an
 accepted upload, use a fresh push for a new binary. Check Actions logs and
 store status separately. Store review and rejections remain outside CI.
+
+Include [checks only] in the pushed tip commit message to run checks without publishing.
