@@ -20,8 +20,8 @@ android {
         applicationId = "co.mano.attendance"
         minSdk = 24
         targetSdk = 36
-        versionCode = 26
-        versionName = "1.4.0"
+        versionCode = System.getenv("CI_BUILD_NUMBER")?.toInt() ?: 26
+        versionName = System.getenv("CI_VERSION") ?: "1.4.0"
         multiDexEnabled = true // Fixes "crash" due to method limit on older devices
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

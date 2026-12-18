@@ -1,0 +1,117 @@
+name: Mobile release
+on:
+  push:
+    branches: [android, ios]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.0'
+      - run: |
+          touch .env
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib test
+          flutter test --no-pub
+
+  publish:
+    needs: check
+    # Creating the branch runs checks only.
+    if: github.event.created == false
+    environment: ${{ github.ref_name }}
+    runs-on: ${{ github.ref_name == 'ios' && 'macos-15' || 'ubuntu-latest' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare public app configuration and version
+        env:
+          CLIENT_ENV: ${{ secrets.CLIENT_ENV }}
+          FIREBASE_BASE64: ${{ secrets.FIREBASE_BASE64 }}
+          BUILD_OFFSET: ${{ vars.BUILD_OFFSET || '26' }}
+        run: |
+          set -eu
+          : "${CLIENT_ENV:?Set CLIENT_ENV in the branch environment}"
+          : "${FIREBASE_BASE64:?Set FIREBASE_BASE64 in the branch environment}"
+          printf '%s\n' "$CLIENT_ENV" > .env
+          grep -q '^API_BASE_URL=https://.' .env
+          if grep -Eq '^[[:space:]]*(EMAIL_PASS|GMAIL_CLIENT_SECRET|GMAIL_REFRESH_TOKEN)=' .env; then
+            echo "::error::Never bundle mail credentials in the app"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_NAME" == ios ]]; then
+            printf %s "$FIREBASE_BASE64" | base64 -D > ios/Runner/GoogleService-Info.plist
+          else
+            printf %s "$FIREBASE_BASE64" | base64 -d > android/app/google-services.json
+          fi
+          [[ "$BUILD_OFFSET" =~ ^[0-9]+$ ]]
+          version=$(awk '/^version:/ {print $2}' pubspec.yaml)
+          version=${version%+*}
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "CI_VERSION=${version%.*}.$(( ${version##*.} + GITHUB_RUN_NUMBER ))" >> "$GITHUB_ENV"
+          echo "CI_BUILD_NUMBER=$(( BUILD_OFFSET + GITHUB_RUN_NUMBER ))" >> "$GITHUB_ENV"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.0'
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+      - run: |
+          gem install fastlane --no-document
+          flutter pub get --enforce-lockfile
+      - uses: actions/setup-java@v4
+        if: github.ref_name == 'android'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Sign Android bundle
+        if: github.ref_name == 'android'
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PROPERTIES: ${{ secrets.ANDROID_KEY_PROPERTIES }}
+        run: |
+          umask 077
+          printf %s "${KEYSTORE:?Missing ANDROID_KEYSTORE_BASE64}" | base64 -d > "$RUNNER_TEMP/upload.jks"
+          printf '%s\nstoreFile=%s/upload.jks\n' "${PROPERTIES:?Missing ANDROID_KEY_PROPERTIES}" "$RUNNER_TEMP" > android/key.properties
+          flutter build appbundle --release --no-pub --build-name="$CI_VERSION" --build-number="$CI_BUILD_NUMBER"
+      - name: Publish to Google Play production
+        if: github.ref_name == 'android'
+        env:
+          PLAY_JSON: ${{ secrets.PLAY_JSON }}
+        run: fastlane android production
+      - name: Prepare iOS workspace
+        if: github.ref_name == 'ios'
+        run: |
+          flutter build ios --release --no-codesign --config-only --no-pub --build-name="$CI_VERSION" --build-number="$CI_BUILD_NUMBER"
+          cd ios
+          pod install --repo-update
+      - name: Sign and submit to App Store
+        if: github.ref_name == 'ios'
+        env:
+          P12: ${{ secrets.IOS_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
+          PROFILE: ${{ secrets.IOS_PROFILE_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_BASE64: ${{ secrets.ASC_KEY_BASE64 }}
+          RELEASE_NOTES: ${{ vars.RELEASE_NOTES }}
+          APP_LOCALE: ${{ vars.APP_LOCALE || 'en-US' }}
+        run: |
+          umask 077
+          printf %s "${P12:?Missing IOS_P12_BASE64}" | base64 -D > "$RUNNER_TEMP/dist.p12"
+          printf %s "${PROFILE:?Missing IOS_PROFILE_BASE64}" | base64 -D > "$RUNNER_TEMP/dist.mobileprovision"
+          fastlane ios production

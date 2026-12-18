@@ -1,0 +1,61 @@
+def required(key)
+  value = ENV.fetch(key)
+  UI.user_error!("Missing #{key}") if value.strip.empty?
+  value
+end
+
+platform :android do
+  lane :production do
+    upload_to_play_store(
+      package_name: "co.mano.attendance",
+      json_key_data: required("PLAY_JSON"),
+      aab: File.join(required("GITHUB_WORKSPACE"), "build/app/outputs/bundle/release/app-release.aab"),
+      track: "production", release_status: "completed",
+      skip_upload_metadata: true, skip_upload_images: true,
+      skip_upload_screenshots: true, skip_upload_changelogs: true
+    )
+  end
+end
+
+platform :ios do
+  lane :production do
+    bundle = "co.in.attendance.manoattendance"
+    team = "9MHB422YK4"
+    temp = required("RUNNER_TEMP")
+    notes = required("RELEASE_NOTES")
+    api = app_store_connect_api_key(
+      key_id: required("ASC_KEY_ID"), issuer_id: required("ASC_ISSUER_ID"),
+      key_content: required("ASC_KEY_BASE64"), is_key_content_base64: true
+    )
+    require "securerandom"
+    password = SecureRandom.hex(32)
+    create_keychain(name: "mobile-ci", password: password, unlock: true,
+                    default_keychain: true, timeout: 5400, add_to_search_list: true)
+    import_certificate(
+      certificate_path: "#{temp}/dist.p12",
+      certificate_password: required("P12_PASSWORD"),
+      keychain_name: "mobile-ci",
+      keychain_password: password
+    )
+    profile = "#{temp}/dist.mobileprovision"
+    install_provisioning_profile(path: profile)
+    name = FastlaneCore::ProvisioningProfile.parse(profile)["Name"]
+    update_code_signing_settings(
+      path: "ios/Runner.xcodeproj", targets: ["Runner"], build_configurations: ["Release"],
+      use_automatic_signing: false, team_id: team,
+      code_sign_identity: "Apple Distribution", profile_name: name
+    )
+    ipa = build_app(
+      workspace: "ios/Runner.xcworkspace", scheme: "Runner", configuration: "Release",
+      export_method: "app-store",
+      export_options: { provisioningProfiles: { bundle => name } }
+    )
+    upload_to_app_store(
+      api_key: api, app_identifier: bundle, ipa: ipa,
+      app_version: required("CI_VERSION"), skip_screenshots: true,
+      release_notes: { required("APP_LOCALE") => notes },
+      force: true, submit_for_review: true, automatic_release: true,
+      precheck_include_in_app_purchases: false
+    )
+  end
+end
